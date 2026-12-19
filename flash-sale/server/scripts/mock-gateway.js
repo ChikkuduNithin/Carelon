@@ -31,12 +31,14 @@ async function main() {
       ? { reservationId, paymentRef, amount: Number(opts.amount) }
       : { reservationId, paymentRef, reason: 'card_declined' };
   const raw = JSON.stringify(payload);
+  const timestamp = String(Math.floor(Date.now() / 1000));
 
   const res = await fetch(`${opts.base}/api/payments/${action === 'pay' ? 'confirm' : 'failure'}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'X-Payment-Signature': sign(config.paymentWebhookSecret, raw),
+      'X-Payment-Timestamp': timestamp,
+      'X-Payment-Signature': sign(config.paymentWebhookSecret, timestamp, raw),
       'Idempotency-Key': paymentRef, // one payment = one key, so gateway retries are safe
     },
     body: raw,

@@ -42,15 +42,31 @@ function createPaymentService({ db, redis, reservationService, logger = console 
    *   4. MongoDB sold-count guard (never more than totalStock)
    *   5. insert the order (unique per reservation) and mark the reservation CONFIRMED
    */
+  /**
+   * A reservation can be paid ONCE. If the order on file came from a different
+   * payment, this one is a second charge for the same phone: refund it.
+   */
+  function respondFor(order, paymentRef) {
+    if (order.paymentRef !== paymentRef) {
+      logger.error(`[ALERT] duplicate payment ${paymentRef} for reservation ${order.reservationId} (paid by ${order.paymentRef})`);
+      throw new AppError(409, 'DUPLICATE_PAYMENT', 'This reservation was already paid by another payment. Refund this one.', {
+        refund: true,
+        orderId: order._id,
+      });
+    }
+    return orderResponse(order);
+  }
+
   async function confirm({ reservationId, paymentRef, amount }) {
     const existing = await orders.findByReservationId(reservationId);
-    if (existing) return orderResponse(existing);
+    if (existing) return respondFor(existing, paymentRef);
 
     const reservation = await reservations.findByReservationId(reservationId);
     if (!reservation) throw new AppError(404, 'RESERVATION_NOT_FOUND', 'No such reservation');
     const { saleId, userId } = reservation;
 
     const sale = await sales.findById(saleId);
+    if (!sale) throw new AppError(404, 'SALE_NOT_FOUND', `Sale "${saleId}" not found`);
     if (amount !== sale.salePrice) {
       // Do not touch the hold: the customer can still pay the right amount.
       throw new AppError(400, 'AMOUNT_MISMATCH', `Expected ${sale.salePrice} paise, got ${amount}`);
@@ -69,7 +85,7 @@ function createPaymentService({ db, redis, reservationService, logger = console 
         saleId, userId, reservationId, paymentRef, amount,
         status: 'REFUND_REQUIRED', reason: outcome,
       });
-      return orderResponse(order);
+      return respondFor(order, paymentRef);
     }
 
     // outcome is CONFIRMED or ALREADY_CONFIRMED (a retry after a crash between steps).
@@ -77,7 +93,11 @@ function createPaymentService({ db, redis, reservationService, logger = console 
     if (guard === 'OVER_CAPACITY') {
       // Should be impossible while Redis is healthy. If it ever happens (e.g.
       // Redis lost data), MongoDB refuses the oversell and we refund.
-      logger.error(`[ALERT] sold-count guard blocked an oversell: sale=${saleId} reservation=${reservationId}`);
+      logger.error(`[ALERT] sold-count guard blocked an oversell: sale=${saleId} reservation=${reservationId}; run rebuild-cache`);
+      // The customer is refunded, so do not leave them marked as a buyer in
+      // Redis (they could never try again). The unit is NOT returned to stock:
+      // MongoDB says everything is sold, so Redis was over-counting.
+      await guardRedis(() => redis.hdel(k.buyers, userId));
       await orders.createOnce({
         saleId, userId, reservationId, paymentRef, amount,
         status: 'REFUND_REQUIRED', reason: 'SOLD_COUNT_GUARD',
@@ -85,9 +105,12 @@ function createPaymentService({ db, redis, reservationService, logger = console 
       throw new AppError(409, 'SOLD_COUNT_GUARD', 'All units are already sold. A refund is required.', { refund: true });
     }
 
+    // Two DIFFERENT payments can race through the steps above (confirm.lua says
+    // ALREADY_CONFIRMED to the second). The unique index lets only one order
+    // in; createOnce returns the winner, and respondFor refunds the loser.
     const order = await orders.createOnce({ saleId, userId, reservationId, paymentRef, amount, status: 'CONFIRMED' });
-    await reservations.markConfirmed(reservationId, order._id);
-    return orderResponse(order);
+    if (order.paymentRef === paymentRef) await reservations.markConfirmed(reservationId, order._id);
+    return respondFor(order, paymentRef);
   }
 
   /** Payment failed at the gateway: release the unit (to waitlist #1 or stock). */

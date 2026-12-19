@@ -115,6 +115,26 @@ describe('security and validation', () => {
     expect((await me('u1')).body.status).toBe('RESERVED'); // nothing changed
   });
 
+  test('[audit] replay protection: a callback older than 5 minutes is rejected (401 SIGNATURE_EXPIRED)', async () => {
+    await createSale();
+    const { body } = await reserve('u1');
+    const old = Math.floor(Date.now() / 1000) - 301;
+    const res = await pay(ctx.app, body.reservationId, { timestamp: old }); // correctly signed, but stale
+    expect([res.status, res.body.error.code]).toEqual([401, 'SIGNATURE_EXPIRED']);
+    expect((await me('u1')).body.status).toBe('RESERVED');
+  });
+
+  test('[audit] the timestamp is covered by the signature: changing it breaks the signature', async () => {
+    await createSale();
+    const { body } = await reserve('u1');
+    const payload = { reservationId: body.reservationId, paymentRef: 'p', amount: 1_000_000 };
+    const now = Math.floor(Date.now() / 1000);
+    const { sign } = require('../src/payments/signature');
+    const signedForOtherTime = sign(require('../src/config').paymentWebhookSecret, String(now - 100), JSON.stringify(payload));
+    const res = await gatewayCall(ctx.app, 'confirm', payload, { timestamp: now, signature: signedForOtherTime });
+    expect([res.status, res.body.error.code]).toEqual([401, 'INVALID_SIGNATURE']);
+  });
+
   test('wrong amount: 400 AMOUNT_MISMATCH and the hold is kept', async () => {
     await createSale();
     const { body } = await reserve('u1');
@@ -181,6 +201,37 @@ describe('payment fails', () => {
   });
 });
 
+describe('[audit] double charges and missing records', () => {
+  test('a SECOND payment (different paymentRef) for a paid reservation: 409 DUPLICATE_PAYMENT, refund', async () => {
+    await createSale();
+    const { body } = await reserve('u1');
+    await pay(ctx.app, body.reservationId, { paymentRef: 'pay_A' }).expect(200);
+    const res = await pay(ctx.app, body.reservationId, { paymentRef: 'pay_B' });
+    expect([res.status, res.body.error?.code, res.body.error?.details?.refund]).toEqual([409, 'DUPLICATE_PAYMENT', true]);
+    expect((await saleDoc()).soldCount).toBe(1);
+  });
+
+  test('two DIFFERENT payments racing for one reservation: one confirms, the other is refunded', async () => {
+    await createSale();
+    const { body } = await reserve('u1');
+    const results = await Promise.all([
+      pay(ctx.app, body.reservationId, { paymentRef: 'pay_A' }),
+      pay(ctx.app, body.reservationId, { paymentRef: 'pay_B' }),
+    ]);
+    expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+    expect((await saleDoc()).soldCount).toBe(1);
+    expect(await orders().countDocuments()).toBe(1);
+  });
+
+  test('sale record missing in MongoDB: 404 SALE_NOT_FOUND, not a 500 crash', async () => {
+    await createSale();
+    const { body } = await reserve('u1');
+    await ctx.db.collection('sales').deleteOne({ _id: SALE });
+    const res = await pay(ctx.app, body.reservationId);
+    expect([res.status, res.body.error?.code]).toEqual([404, 'SALE_NOT_FOUND']);
+  });
+});
+
 describe('defence in depth: the MongoDB sold-count guard', () => {
   test('even if Redis wrongly allowed an 11th sale, MongoDB refuses it', async () => {
     await createSale({ totalStock: 1 });
@@ -193,5 +244,7 @@ describe('defence in depth: the MongoDB sold-count guard', () => {
     expect(res.body.error.code).toBe('SOLD_COUNT_GUARD');
     expect((await saleDoc()).soldCount).toBe(1); // still 1, never 2
     expect(await orders().findOne({ reservationId: body.reservationId })).toMatchObject({ status: 'REFUND_REQUIRED' });
+    // [audit] the refunded customer is not left marked as a buyer in Redis (they could never retry).
+    expect(await ctx.redis.hexists(saleKeys(SALE).buyers, 'u1')).toBe(0);
   });
 });

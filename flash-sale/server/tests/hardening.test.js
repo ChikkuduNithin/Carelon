@@ -69,7 +69,9 @@ describe('Redis loses all its data (disaster recovery)', () => {
     const before = await snapshot();
 
     await ctx.redis.flushdb(); // Redis crashed and came back empty
-    expect((await request(ctx.app).get(`/api/sales/${SALE}`)).status).toBe(404);
+    // The sale still exists (MongoDB), only its live state is gone: "retry", not "not found".
+    const gone = await request(ctx.app).get(`/api/sales/${SALE}`);
+    expect([gone.status, gone.body.error.code]).toEqual([503, 'SALE_STATE_UNAVAILABLE']);
 
     const res = await admin('rebuild-cache').expect(200);
     expect(res.body).toMatchObject({ stock: 0, holds: 2, waitlist: 3, buyers: 1 });
@@ -144,6 +146,7 @@ describe('reconciler repairs Redis <-> MongoDB drift (e.g. a crash mid-request)'
   test('a consistent sale needs no repairs', async () => {
     await busySale();
     expect(await reconciler().reconcileSale(SALE)).toEqual({
+      rebuilt: false,
       holdsRecorded: 0,
       waitlistRecorded: 0,
       staleHoldsClosed: 0,

@@ -26,7 +26,7 @@ function createApp({ redis, db, config = defaultConfig }) {
   const reservationService = createReservationService({ db, redis });
   const expiryWorker = createExpiryWorker({ db, redis, reservationService, intervalMs: config.sweepIntervalMs });
   const paymentService = createPaymentService({ db, redis, reservationService });
-  const reconciler = createReconciler({ db, redis, intervalMs: config.reconcileIntervalMs });
+  const reconciler = createReconciler({ db, redis, ensureRedisState: saleService.ensureRedisState, intervalMs: config.reconcileIntervalMs });
 
   const app = express();
   // Keep the raw bytes too: payment signatures are computed over the exact body.

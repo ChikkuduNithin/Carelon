@@ -1,5 +1,7 @@
-# Redis for the flash sale.
-# MongoDB is NOT here: we use the MongoDB service already running on this machine (127.0.0.1:27017).
+# Redis for the flash sale, plus an OPTIONAL MongoDB.
+#   docker compose up -d redis          -> Redis only (use a MongoDB already on 127.0.0.1:27017)
+#   docker compose --profile full up -d -> Redis + MongoDB 8 (no local MongoDB needed)
+# Only one MongoDB can own port 27017: stop a local one before using the "full" profile.
 services:
   redis:
     image: redis:7-alpine
@@ -20,5 +22,20 @@ services:
       timeout: 3s
       retries: 5
 
+  mongo:
+    image: mongo:8
+    container_name: flashsale-mongo
+    profiles: ["full"] # not started by a plain `docker compose up`
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
 volumes:
   redis-data:
+  mongo-data:

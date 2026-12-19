@@ -11,13 +11,17 @@ async function main() {
   await ensureIndexes(db);
   const app = createApp({ redis, db });
 
-  // Make sure every sale in MongoDB has its settings in Redis (never resets live stock).
+  // Every sale in MongoDB gets its Redis state: settings refreshed if present,
+  // full rebuild from MongoDB if Redis lost it. Live stock is never reset.
   const synced = await app.locals.services.saleService.syncAllToRedis();
   console.log(`Synced ${synced} sale(s) to Redis`);
 
   // Release unpaid holds every second (safe on every instance at once).
-  const { expiryWorker } = app.locals.services;
+  const { expiryWorker, reconciler } = app.locals.services;
   expiryWorker.start();
+  // Repair any Redis/MongoDB drift left by a crash: once now, then every minute.
+  await reconciler.tick();
+  reconciler.start();
 
   const server = app.listen(config.port, () => {
     console.log(`Flash sale server listening on http://localhost:${config.port}`);
@@ -27,6 +31,7 @@ async function main() {
   const shutdown = (signal) => {
     console.log(`${signal} received, shutting down...`);
     expiryWorker.stop();
+    reconciler.stop();
     server.close(async () => {
       await Promise.allSettled([redis.quit(), mongoClient.close()]);
       process.exit(0);

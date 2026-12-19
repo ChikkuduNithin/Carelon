@@ -139,6 +139,8 @@ h1, h2, h3, p { margin: 0; }
 .tile--won { background: #fde9f0; box-shadow: inset 3px 0 0 var(--rose); }
 .tile--line { background: #fff4d6; box-shadow: inset 3px 0 0 var(--marigold); }
 .tile--no { background: #eeeaf8; }
+.tile--paid { background: #dcf1f1; box-shadow: inset 3px 0 0 var(--teal); }
+.tile__was { font-size: 0.8em; opacity: 0.7; }
 .rush__subhead { font-size: var(--s0); font-weight: 600; margin: 24px 0 8px; }
 .rush__empty { color: var(--ink-soft); }
 .queue { margin: 0; padding-left: 1.6em; columns: 2; column-gap: 24px; }

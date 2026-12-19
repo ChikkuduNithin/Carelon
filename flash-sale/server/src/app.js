@@ -10,6 +10,9 @@ const { createExpiryWorker } = require('./services/expiryWorker');
 const { createPaymentService } = require('./services/paymentService');
 const { paymentsRouter } = require('./routes/payments');
 const { createReconciler } = require('./services/reconciler');
+const { devRouter } = require('./routes/dev');
+const path = require('path');
+const fs = require('fs');
 const { notFound, errorHandler } = require('./middleware/errorHandler');
 
 /**
@@ -34,6 +37,17 @@ function createApp({ redis, db, config = defaultConfig }) {
   app.use('/api/reservations', reservationsRouter({ reservationService }));
   app.use('/api/payments', paymentsRouter({ paymentService, redis, webhookSecret: config.paymentWebhookSecret }));
   app.use('/api/admin', adminRouter({ saleService, expiryWorker, reconciler, adminKey: config.adminKey }));
+
+  if (config.enableDevRoutes) {
+    app.use('/api/dev', devRouter({ db, redis, saleService, paymentService }));
+  }
+
+  // Serve the built React app (client/dist) if it exists: one URL for the whole demo.
+  const clientDist = path.join(__dirname, '..', '..', 'client', 'dist');
+  if (fs.existsSync(clientDist)) {
+    app.use(express.static(clientDist));
+    app.get(/^\/(?!api\/|health).*/, (req, res) => res.sendFile(path.join(clientDist, 'index.html')));
+  }
 
   app.use(notFound);
   app.use(errorHandler);

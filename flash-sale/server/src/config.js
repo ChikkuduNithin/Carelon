@@ -6,6 +6,8 @@ const config = {
   mongoUri: process.env.MONGO_URI || 'mongodb://127.0.0.1:27017',
   mongoDb: process.env.MONGO_DB || 'flashsale',
   redisUrl: process.env.REDIS_URL || 'redis://127.0.0.1:6379/0',
+  // Demo helpers for the React client. Never enabled in production.
+  enableDevRoutes: process.env.NODE_ENV !== 'production',
   adminKey: process.env.ADMIN_KEY || 'dev-admin-key',
   sweepIntervalMs: Number(process.env.SWEEP_INTERVAL_MS || 1000), // expiry sweeper period
   reconcileIntervalMs: Number(process.env.RECONCILE_INTERVAL_MS || 60_000), // Redis<->MongoDB repair period

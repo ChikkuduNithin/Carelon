@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const { z } = require('zod');
 const { AppError } = require('../errors');
 const { saleKeys } = require('../redis/keys');
@@ -27,6 +28,9 @@ const createSaleSchema = z
     message: 'endAt must be after startAt',
     path: ['endAt'],
   });
+
+/** Members per ZADD/HSET while staging a rebuild: keeps every write small. */
+const REBUILD_BATCH = 5000;
 
 /** The fields Redis needs. Times are stored as epoch milliseconds so Lua can compare numbers. */
 function toRedisMeta(sale) {
@@ -163,7 +167,8 @@ function createSaleService({ db, redis }) {
    *   waitlist <- reservations WAITLISTED, in original arrival order
    *   stock    =  totalStock - bought - held
    *   seq      =  highest seq MongoDB has seen (new decisions continue above it)
-   * Written in one MULTI, so no request sees a half-rebuilt sale.
+   * Large collections are staged in batches, then swapped in by one MULTI, so
+   * no request sees a half-rebuilt sale.
    *
    * MongoDB can lag Redis by a moment, so a hold made in the last instant
    * before the crash may be missing. That unit simply returns to stock; the
@@ -173,7 +178,9 @@ function createSaleService({ db, redis }) {
     const sale = await repo.findById(saleId);
     if (!sale) throw new AppError(404, 'SALE_NOT_FOUND', `Sale "${saleId}" not found`);
     const docs = await db.collection('reservations').find({ saleId }).toArray();
-    const now = Date.now();
+    // "Is this hold still live?" is decided by the REDIS clock, the same clock
+    // reserve.lua used to stamp the expiry and the one the sweeper will use.
+    const now = redisTimeToMs(await guardRedis(() => redis.time()));
 
     const buyers = docs.filter((d) => d.status === 'CONFIRMED');
     let holds = docs
@@ -188,19 +195,53 @@ function createSaleService({ db, redis }) {
       console.error(`[rebuild] ${saleId}: ${holds.length} holds but only ${room} units left; keeping the earliest`);
       holds = holds.slice(0, room);
     }
-    const maxSeq = Math.max(0, ...docs.map((d) => d.lastSeq || 0), ...docs.map((d) => d.waitlistSeq || 0));
+    // A plain loop, NOT Math.max(...array): spreading hundreds of thousands of
+    // arguments (maxWaitlist allows 1,000,000) overflows the call stack.
+    let maxSeq = 0;
+    for (const d of docs) {
+      if ((d.lastSeq || 0) > maxSeq) maxSeq = d.lastSeq;
+      if ((d.waitlistSeq || 0) > maxSeq) maxSeq = d.waitlistSeq;
+    }
 
+    // The collections can be huge (a waitlist of up to 1,000,000), and one giant
+    // MULTI is a single multi-megabyte write that can stall. So they are first
+    // written into private STAGING keys in small batches; nobody reads those.
+    // Then ONE small MULTI swaps them in with RENAME, so no request ever sees a
+    // half-rebuilt sale. Staging keys keep the {saleId} hash tag (same cluster
+    // slot) and carry a TTL so a crashed rebuild leaves nothing behind for long.
     const k = saleKeys(saleId);
-    const tx = redis
-      .multi()
-      .del(k.meta, k.stock, k.holds, k.holdIds, k.waitlist, k.buyers, k.seq)
-      .hset(k.meta, toRedisMeta(sale))
-      .set(k.stock, room - holds.length)
-      .set(k.seq, maxSeq);
-    for (const h of holds) tx.zadd(k.holds, h.expiresAt.getTime(), h.userId).hset(k.holdIds, h.userId, h.reservationId);
-    for (const w of waitlist) tx.zadd(k.waitlist, w.waitlistSeq, w.userId);
-    for (const b of buyers) tx.hset(k.buyers, b.userId, b.reservationId);
-    await guardRedis(async () => execResults(await tx.exec()));
+    const runId = crypto.randomUUID();
+    const staged = {
+      holds: { key: `${k.holds}:rebuild:${runId}`, add: 'zadd', pairs: holds.map((h) => [h.expiresAt.getTime(), h.userId]) },
+      holdIds: { key: `${k.holdIds}:rebuild:${runId}`, add: 'hset', pairs: holds.map((h) => [h.userId, h.reservationId]) },
+      waitlist: { key: `${k.waitlist}:rebuild:${runId}`, add: 'zadd', pairs: waitlist.map((w) => [w.waitlistSeq, w.userId]) },
+      buyers: { key: `${k.buyers}:rebuild:${runId}`, add: 'hset', pairs: buyers.map((b) => [b.userId, b.reservationId]) },
+    };
+    const stagingKeys = Object.values(staged).map((s) => s.key);
+
+    try {
+      for (const { key, add, pairs } of Object.values(staged)) {
+        for (let i = 0; i < pairs.length; i += REBUILD_BATCH) {
+          const args = pairs.slice(i, i + REBUILD_BATCH).flat();
+          await guardRedis(async () => execResults(await redis.pipeline()[add](key, ...args).pexpire(key, 600_000).exec()));
+        }
+      }
+
+      const tx = redis
+        .multi()
+        .del(k.meta, k.stock, k.holds, k.holdIds, k.waitlist, k.buyers, k.seq)
+        .hset(k.meta, toRedisMeta(sale))
+        .set(k.stock, room - holds.length)
+        .set(k.seq, maxSeq);
+      for (const [name, { key, pairs }] of Object.entries(staged)) {
+        // RENAME of a missing key is an error, and RENAME keeps the staging TTL.
+        if (pairs.length) tx.rename(key, k[name]).persist(k[name]);
+      }
+      await guardRedis(async () => execResults(await tx.exec()));
+    } catch (err) {
+      await redis.del(...stagingKeys).catch(() => {});
+      throw err;
+    }
 
     return {
       saleId,

@@ -12,6 +12,10 @@ function errorHandler(err, req, res, next) {
       error: { code: err.code, message: err.message, ...(err.details && { details: err.details }) },
     });
   }
+  // MongoDB unreachable -> 503, so clients know to retry (not a 500 "bug").
+  if (/^Mongo(ServerSelection|Network|NetworkTimeout)Error$/.test(err.name)) {
+    return res.status(503).json({ error: { code: 'DB_UNAVAILABLE', message: 'Database temporarily unavailable. Please retry.' } });
+  }
   if (err.type === 'entity.parse.failed') {
     return res.status(400).json({ error: { code: 'INVALID_JSON', message: 'Request body is not valid JSON' } });
   }

@@ -19,4 +19,18 @@ function requireAdmin(adminKey) {
   };
 }
 
-module.exports = { requireAdmin, safeEqual };
+/**
+ * Customer endpoints: DEV STUB for login. The bearer token IS the userId,
+ * e.g. "Authorization: Bearer u1". In production this middleware would verify
+ * a signed JWT and read the userId from it; nothing else in the app changes.
+ */
+function requireCustomer(req, res, next) {
+  const match = /^Bearer ([A-Za-z0-9_-]{1,64})$/.exec(req.get('Authorization') || '');
+  if (!match) {
+    return next(new AppError(401, 'UNAUTHORIZED', 'Send "Authorization: Bearer <userId>"'));
+  }
+  req.userId = match[1];
+  return next();
+}
+
+module.exports = { requireAdmin, requireCustomer, safeEqual };

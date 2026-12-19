@@ -1,4 +1,5 @@
 const Redis = require('ioredis');
+const { registerScripts } = require('../redis/scripts');
 
 /**
  * Creates a Redis client configured to FAIL FAST (our "fail closed" decision).
@@ -28,6 +29,7 @@ function createRedis(url) {
     if (down) console.warn('[redis] reconnected');
     down = false;
   });
+  registerScripts(redis); // reserveUnit / releaseUnit Lua commands
   return redis;
 }
 

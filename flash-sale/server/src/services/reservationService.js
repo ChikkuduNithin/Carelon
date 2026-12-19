@@ -1,0 +1,115 @@
+const crypto = require('crypto');
+const { AppError } = require('../errors');
+const { saleKeys } = require('../redis/keys');
+const { guardRedis } = require('../redis/guard');
+const { createReservationRepo } = require('../repositories/reservationRepo');
+
+const dbUnavailable = () =>
+  new AppError(503, 'DB_UNAVAILABLE', 'Could not record your reservation. Nothing was held for you; please retry.');
+
+function createReservationService({ db, redis, logger = console }) {
+  const repo = createReservationRepo(db);
+
+  /**
+   * Gives a held unit back (to waitlist #1, or to stock). Atomic in Redis.
+   * If someone was promoted, record their new hold in MongoDB.
+   * Returns the parsed Redis result.
+   */
+  async function releaseHold(saleId, userId, reservationId) {
+    const k = saleKeys(saleId);
+    const r = await guardRedis(() =>
+      redis.releaseUnit(k.meta, k.stock, k.holds, k.holdIds, k.waitlist, k.seq, userId, reservationId, crypto.randomUUID())
+    );
+    const [outcome, seq] = r;
+    const result = { outcome, seq };
+
+    if (outcome === 'PROMOTED') {
+      const [, , promotedUserId, promotedReservationId, expiresAtMs] = r;
+      Object.assign(result, { promotedUserId, promotedReservationId, expiresAt: new Date(Number(expiresAtMs)) });
+      try {
+        await repo.markReserved(saleId, promotedUserId, seq, {
+          reservationId: promotedReservationId,
+          expiresAt: result.expiresAt,
+        });
+      } catch (err) {
+        // Redis already gave them the unit (Redis is the live truth). The
+        // reconciler (F6) writes the missing MongoDB record later.
+        logger.error(`[release] promoted ${promotedUserId} but MongoDB write failed: ${err.message}`);
+      }
+    }
+    return result;
+  }
+
+  /**
+   * "Add to Cart". Redis decides atomically; then MongoDB records the decision.
+   * Returns { httpStatus, body }.
+   */
+  async function reserve(saleId, userId) {
+    const k = saleKeys(saleId);
+    const newReservationId = crypto.randomUUID();
+
+    const r = await guardRedis(() =>
+      redis.reserveUnit(k.meta, k.stock, k.holds, k.holdIds, k.waitlist, k.buyers, k.seq, userId, newReservationId)
+    );
+    const outcome = r[0];
+
+    switch (outcome) {
+      case 'RESERVED': {
+        const [, reservationId, expiresAtMs, seq] = r;
+        const expiresAt = new Date(Number(expiresAtMs));
+        try {
+          await repo.markReserved(saleId, userId, seq, { reservationId, expiresAt });
+        } catch (err) {
+          // COMPENSATION: Redis gave this customer a unit, but we could not
+          // record it durably. Give the unit back (to waitlist #1 or to stock)
+          // and tell the customer to retry. No unit is ever lost.
+          logger.error(`[reserve] MongoDB write failed, releasing hold of ${userId}: ${err.message}`);
+          await releaseHold(saleId, userId, reservationId);
+          throw dbUnavailable();
+        }
+        return { httpStatus: 201, body: { status: 'RESERVED', reservationId, expiresAt: expiresAt.toISOString() } };
+      }
+
+      case 'ALREADY_RESERVED': {
+        const [, reservationId, expiresAtMs] = r;
+        const expiresAt = new Date(Number(expiresAtMs)).toISOString();
+        return { httpStatus: 200, body: { status: 'RESERVED', reservationId, expiresAt } };
+      }
+
+      case 'WAITLISTED': {
+        const [, position, seq] = r;
+        try {
+          await repo.markWaitlisted(saleId, userId, seq);
+        } catch (err) {
+          // Undo: take them off the waitlist (ZREM is a single atomic command).
+          logger.error(`[reserve] MongoDB write failed, removing ${userId} from waitlist: ${err.message}`);
+          await guardRedis(() => redis.zrem(k.waitlist, userId));
+          throw dbUnavailable();
+        }
+        return { httpStatus: 202, body: { status: 'WAITLISTED', position } };
+      }
+
+      case 'ALREADY_WAITLISTED':
+        return { httpStatus: 202, body: { status: 'WAITLISTED', position: r[1] } };
+
+      case 'NOT_STARTED':
+        throw new AppError(403, 'SALE_NOT_STARTED', 'The sale has not started yet', {
+          startAt: new Date(Number(r[1])).toISOString(),
+        });
+      case 'ENDED':
+        throw new AppError(410, 'SALE_ENDED', 'The sale has ended');
+      case 'ALREADY_PURCHASED':
+        throw new AppError(409, 'ALREADY_PURCHASED', 'You have already bought this item (limit 1 per customer)');
+      case 'SOLD_OUT':
+        throw new AppError(409, 'SOLD_OUT', 'Sold out, and the waitlist is full');
+      case 'SALE_NOT_FOUND':
+        throw new AppError(404, 'SALE_NOT_FOUND', `Sale "${saleId}" not found`);
+      default:
+        throw new Error(`Unexpected reserve outcome: ${outcome}`);
+    }
+  }
+
+  return { reserve, releaseHold };
+}
+
+module.exports = { createReservationService };

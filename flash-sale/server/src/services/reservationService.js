@@ -1,8 +1,11 @@
 const crypto = require('crypto');
 const { AppError } = require('../errors');
 const { saleKeys } = require('../redis/keys');
-const { guardRedis } = require('../redis/guard');
+const { guardRedis, execResults } = require('../redis/guard');
+const { redisTimeToMs } = require('../redis/time');
 const { createReservationRepo } = require('../repositories/reservationRepo');
+
+const FINAL_STATUSES = new Set(['CONFIRMED', 'EXPIRED', 'PAYMENT_FAILED', 'CANCELLED', 'REFUND_REQUIRED']);
 
 const dbUnavailable = () =>
   new AppError(503, 'DB_UNAVAILABLE', 'Could not record your reservation. Nothing was held for you; please retry.');
@@ -109,7 +112,57 @@ function createReservationService({ db, redis, logger = console }) {
     }
   }
 
-  return { reserve, releaseHold };
+  /**
+   * GET /api/sales/:saleId/reservations/me: what does this customer have?
+   * Waitlisted customers POLL this every few seconds to learn their position,
+   * or that they were promoted to RESERVED.
+   *
+   * Live states (RESERVED, WAITLISTED) come from REDIS, the live truth, in
+   * one round trip. Final states (CONFIRMED, EXPIRED, ...) come from MongoDB.
+   */
+  async function getMyStatus(saleId, userId) {
+    const k = saleKeys(saleId);
+    const [metaExists, heldUntil, reservationId, rank, isBuyer, time] = await guardRedis(async () =>
+      execResults(
+        await redis
+          .multi()
+          .exists(k.meta)
+          .zscore(k.holds, userId)
+          .hget(k.holdIds, userId)
+          .zrank(k.waitlist, userId)
+          .hexists(k.buyers, userId)
+          .time()
+          .exec()
+      )
+    );
+    if (!metaExists) throw new AppError(404, 'SALE_NOT_FOUND', `Sale "${saleId}" not found`);
+    const nowMs = redisTimeToMs(time);
+
+    if (heldUntil !== null) {
+      const expiresAtMs = Number(heldUntil);
+      // The sweeper may not have run yet: report an expired hold honestly.
+      if (expiresAtMs <= nowMs) return { status: 'EXPIRED', reservationId };
+      return {
+        status: 'RESERVED',
+        reservationId,
+        expiresAt: new Date(expiresAtMs).toISOString(),
+        secondsLeft: Math.floor((expiresAtMs - nowMs) / 1000),
+      };
+    }
+    if (rank !== null) return { status: 'WAITLISTED', position: rank + 1 };
+
+    const doc = await repo.findBySaleAndUser(saleId, userId);
+    if (isBuyer) return { status: 'CONFIRMED', reservationId: doc?.reservationId, orderId: doc?.orderId };
+    if (!doc) throw new AppError(404, 'NO_RESERVATION', 'You have not added this item to your cart');
+    if (FINAL_STATUSES.has(doc.status)) {
+      return { status: doc.status, reservationId: doc.reservationId, ...(doc.orderId && { orderId: doc.orderId }) };
+    }
+    // MongoDB still says RESERVED/WAITLISTED but Redis (the live truth) holds
+    // nothing for them: the hold was released and MongoDB has not caught up.
+    return { status: 'RELEASED' };
+  }
+
+  return { reserve, releaseHold, getMyStatus };
 }
 
 module.exports = { createReservationService };

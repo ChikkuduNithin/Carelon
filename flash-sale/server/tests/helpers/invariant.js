@@ -10,7 +10,7 @@ async function readInventory(redis, saleId) {
   const [stock, holds, buyers, waitlist, total] = await Promise.all([
     redis.get(k.stock),
     redis.zcard(k.holds),
-    redis.scard(k.buyers),
+    redis.hlen(k.buyers),
     redis.zcard(k.waitlist),
     redis.hget(k.meta, 'totalStock'),
   ]);

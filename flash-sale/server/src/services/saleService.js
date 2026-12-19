@@ -2,6 +2,7 @@ const { z } = require('zod');
 const { AppError } = require('../errors');
 const { saleKeys } = require('../redis/keys');
 const { guardRedis, execResults } = require('../redis/guard');
+const { redisTimeToMs } = require('../redis/time');
 const { createSaleRepo } = require('../repositories/saleRepo');
 
 /**
@@ -52,11 +53,6 @@ function computeStatus({ nowMs, startAtMs, endAtMs, stock }) {
   if (nowMs >= endAtMs) return 'ENDED';
   if (stock <= 0) return 'SOLD_OUT';
   return 'ACTIVE';
-}
-
-/** Redis TIME returns [seconds, microseconds] as strings. */
-function redisTimeToMs([sec, micro]) {
-  return Number(sec) * 1000 + Math.floor(Number(micro) / 1000);
 }
 
 function createSaleService({ db, redis }) {

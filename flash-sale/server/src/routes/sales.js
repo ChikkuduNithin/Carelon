@@ -19,6 +19,13 @@ function salesRouter({ saleService, reservationService }) {
     res.status(httpStatus).json(body);
   });
 
+  // GET /api/sales/:saleId/reservations/me -> my status. Waitlisted customers poll this.
+  // 200 { status: RESERVED | WAITLISTED | CONFIRMED | EXPIRED | PAYMENT_FAILED | CANCELLED | RELEASED, ... }
+  // 404 NO_RESERVATION | SALE_NOT_FOUND
+  router.get('/:saleId/reservations/me', requireCustomer, async (req, res) => {
+    res.json(await reservationService.getMyStatus(req.params.saleId, req.userId));
+  });
+
   return router;
 }
 

@@ -141,7 +141,7 @@ describe('sale window and limits', () => {
 
   test('409 ALREADY_PURCHASED for a customer who already bought', async () => {
     await createSale();
-    await ctx.redis.sadd(saleKeys(SALE).buyers, 'u1'); // payment arrives in F5
+    await ctx.redis.hset(saleKeys(SALE).buyers, 'u1', 'some-paid-reservation'); // real payment arrives in F5
     const res = await reserve('u1').expect(409);
     expect(res.body.error.code).toBe('ALREADY_PURCHASED');
   });

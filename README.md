@@ -5,7 +5,7 @@ A backend (with a small React demo) that sells **10 phones at ₹10,000 (50% off
 | | |
 |---|---|
 | **Stack** | Node.js 24 · Express 5 · Redis 7 (atomic Lua scripts) · MongoDB 8 (native driver) · React 19 + Vite |
-| **Tests** | 128 server tests (Jest + Supertest) and 11 client tests (Vitest), including a 2,000-operation random stress test and a test that proves the test suite can catch overselling |
+| **Tests** | 139 server tests (Jest + Supertest) and 14 client tests (Vitest), run by GitHub Actions on every push and pull request to `main`, including a 2,000-operation random stress test and a test that proves the test suite can catch overselling |
 | **Load test** | 1,000 customers across 4 server processes: exactly 10 phones allocated, 0 oversells, p95 700 ms |
 | **Code** | everything lives in [`flash-sale/`](flash-sale/): [`server/`](flash-sale/server/) and [`client/`](flash-sale/client/) |
 
@@ -62,11 +62,12 @@ Everything below is built around getting those two right, then surviving crashes
 
 ## 3. Run it
 
-**You need:** Node 20+ (built on 24), Docker (for Redis), and MongoDB listening on `127.0.0.1:27017`.
+**You need:** Node 20+ (built on 24), Docker (for Redis), and MongoDB listening on `127.0.0.1:27017`. No local MongoDB? Use `docker compose --profile full up -d` instead of the first command: it starts Redis **and** MongoDB 8 (stop any other MongoDB on port 27017 first).
 
 ```bash
 cd flash-sale
 docker compose up -d redis                 # Redis 7: AOF persistence, noeviction
+#   or: docker compose --profile full up -d  # Redis + MongoDB 8
 
 cd server
 npm install
@@ -97,10 +98,13 @@ npm run load-test -- --users 1000 --procs 4          # multi-process proof; exit
 **Tests:**
 
 ```bash
-cd flash-sale/server && npm test     # 128 tests; uses Redis DB 1 and the flashsale_test database only
-cd flash-sale/client && npm test     # 11 tests
+cd flash-sale/server && npm test     # 139 tests; uses Redis DB 1 and the flashsale_test database only
+cd flash-sale/client && npm test     # 14 tests
+cd flash-sale/client && npm run build
 FUZZ_SEED=42 npx jest fuzz           # replay the random stress test with a chosen seed
 ```
+
+**CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs the same server suite against Redis 7 (`--appendonly yes --maxmemory-policy noeviction`) and MongoDB 8 containers, and the client tests plus the production build, on every push and pull request to `main`.
 
 ---
 
@@ -423,7 +427,10 @@ The reconciler repairs drift in both directions, with a 30-second grace period s
 - someone waiting in Redis with no record → record it;
 - a MongoDB `RESERVED` with no live hold in Redis → mark it `EXPIRED`;
 - a buyer in Redis whose purchase is missing in MongoDB → flag it;
+- a corrupted hold in Redis with no reservation id → skip it and log it (never write a `null` reservation id into MongoDB);
 - and if Redis is missing part of a sale → rebuild it.
+
+Each grace check compares timestamps from **one** clock: Redis-derived times (hold expiry) against Redis `TIME`, and MongoDB's `updatedAt` (written by Node) against Node's clock. Clock skew between an app server and Redis can therefore never trigger a repair too early or too late. The rebuild also judges "is this hold still live?" by Redis `TIME`.
 
 ---
 
@@ -486,7 +493,7 @@ Errors always look like `{ "error": { "code": "...", "message": "...", "details"
 | `GET /api/sales/:saleId/reservations/me` | customer | My status (waitlisted customers poll this) | `200 {status, reservationId?, expiresAt?, position?, orderId?}` | `404 NO_RESERVATION` · `429` |
 | `DELETE /api/reservations/:reservationId` | owner | Remove from cart (phone goes to the line) | `200 {released, promotedUserId?}` | `403` not yours · `404` |
 | `POST /api/payments/confirm` | gateway | Payment succeeded | `200 {status: CONFIRMED, orderId}` (a retry returns the same) | `400 AMOUNT_MISMATCH` · `401 INVALID_SIGNATURE / SIGNATURE_EXPIRED` · `404` · `409 DUPLICATE_PAYMENT / SOLD_COUNT_GUARD` (refund) · `410 RESERVATION_EXPIRED` (refund) · `422` key reused with another body |
-| `POST /api/payments/failure` | gateway | Payment failed: release the phone | `200 {released, promotedUserId?}` (repeat-safe) | `401` · `404` · `409` already paid |
+| `POST /api/payments/failure` | gateway | Payment failed: release the phone | `200 {released, promotedUserId?}` (repeat-safe) | `401` · `404` · `409 ALREADY_PAID` (a confirmed order exists) · `409 REFUND_REQUIRED` (an earlier payment got no unit and is being refunded) |
 | `POST /api/admin/sales` | admin | Schedule a sale | `201` | `400 VALIDATION_ERROR` · `409` already exists |
 | `POST /api/admin/sales/:id/release-expired` | admin | Run the expiry sweep now | `200 {released, promoted}` | `404` |
 | `POST /api/admin/sales/:id/rebuild-cache` | admin | Rebuild Redis from MongoDB | `200 {stock, holds, waitlist, buyers, seq}` | `404` |
@@ -513,7 +520,7 @@ curl -X POST localhost:4000/api/sales/diwali-2026-phone/reserve -H "Authorizatio
 | **Redis down** | `503 STORE_UNAVAILABLE` immediately. No fallback allocation. The client reconnects on its own and does not queue commands meanwhile. | **Fail closed.** A second allocator that can disagree is how overselling happens. |
 | **MongoDB down when reserving** | The Redis hold is undone and the customer gets `503 DB_UNAVAILABLE`. | Never hold a phone for someone with no durable record. |
 | **Crash between the Redis step and the MongoDB step** | Payments: the gateway retries, and every step is idempotent. Holds and the line: the reconciler (at boot and every 60 s) writes what is missing. | No transactions, so correctness comes from idempotency plus repair. |
-| **Redis loses all its data** | At startup, by the reconciler, or via `rebuild-cache`: stock, holds, the line (original order) and buyers are rebuilt from MongoDB. | AOF limits loss to about 1 s. A hold made in that last second returns to stock; the MongoDB sold-count guard still blocks any oversell. |
+| **Redis loses all its data** | At startup, by the reconciler, or via `rebuild-cache`: stock, holds, the line (original order) and buyers are rebuilt from MongoDB. Large collections (a line of up to 1,000,000) are written to staging keys in batches of 5,000, then swapped in by one small `MULTI` (`RENAME`), so nobody sees a half-rebuilt sale and no single write is huge. | AOF limits loss to about 1 s. A hold made in that last second returns to stock; the MongoDB sold-count guard still blocks any oversell. |
 | **Redis loses only some keys** (say, the stock key) | Scripts check every key first and refuse: `503 SALE_STATE_UNAVAILABLE`. The reconciler rebuilds the sale. | A missing stock key read as 0 would silently waitlist everyone. Refusing is safe; guessing is not. |
 | **Redis restarts behind MongoDB** | The arrival counter is raised to at least MongoDB's highest `lastSeq`. | Otherwise new writes would look older than old ones and be ignored. |
 | **Redis memory full** | `noeviction`: writes are refused and the API answers 503. | Eviction would delete stock or carts without anyone noticing. |
@@ -554,9 +561,11 @@ All tests run against a **real** Redis (DB 1) and a **real** MongoDB (`flashsale
 | `reservation.test.js` | 9 | Duplicate clicks, expired hold, sale window, waitlist cap, authentication, stale MongoDB writes ignored |
 | `status.test.js` | 9 | `/reservations/me` for every state, including live waitlist position |
 | `expiry.test.js` | 11 | Carts expire, #1 is promoted and #2 moves to position 1, no promotion after the sale ends, two sweepers at once |
-| `payment.test.js` | 21 | Pay, retry, same Idempotency-Key, different paymentRef (`DUPLICATE_PAYMENT`), two racing payments, pay after expiry (`410` + refund, `soldCount` unchanged), failed payment → promotion, second failure is a no-op, signature forged or too old |
+| `payment.test.js` | 23 | Pay, retry, same Idempotency-Key, different paymentRef (`DUPLICATE_PAYMENT`), two racing payments, pay after expiry (`410` + refund, `soldCount` unchanged), failed payment → promotion, second failure is a no-op, signature forged or too old, sold-count guard closes the reservation as `REFUND_REQUIRED`, a failure callback after a refund says `REFUND_REQUIRED` (not `ALREADY_PAID`) |
 | `failure.test.js` | 12 | Redis down → `503` and nothing written; MongoDB write fails → `503` and the hold is undone; partial Redis data loss; counter behind MongoDB; sweeper during a MongoDB outage; 150 corrupted holds |
 | `hardening.test.js` | 11 | Rate limit, reconciler repairs, Redis wiped then `rebuild-cache` restores the exact same state |
+| `reconciler.test.js` | 6 | Orphan holds (no reservation id) are skipped without a crash or duplicate-key error; grace checks use Redis `TIME` with the app clock an hour ahead or behind |
+| `rebuild.test.js` | 3 | A 150,000-person line rebuilds (the old `Math.max(...array)` overflowed the stack); holds are kept or dropped by Redis `TIME`, not the app clock |
 | `sale.test.js`, `health.test.js`, `dev.test.js` | 23 | Sale creation and status, health checks, demo routes off in production |
 | `fuzz.test.js` | 1 | **2,000 random concurrent operations** (reserve, pay, fail, cancel, expire, duplicate payment, forged release). After every round: the invariant holds, `soldCount ≤ 10`, Redis and MongoDB agree on how many sold, and at the end the reconciler finds **nothing** to repair. Seeded and replayable. |
 | `negative-control.test.js` | 2 | A naive "read stock, check, write stock − 1" version run under the same load **does** oversell. This proves the tests are capable of catching the bug they guard against. |
@@ -597,7 +606,7 @@ A single page in [`flash-sale/client/`](flash-sale/client/), styled for a Diwali
 - **The lamp row:** one oil lamp per phone. Lit marigold when free, rose with the holder's name and a countdown when in a cart, teal when paid.
 - **Your cart:** pick any of 20 customers; add to cart, see the 10-minute countdown or your place in line (polled every few seconds), pay, simulate a failed payment, or remove the phone.
 - **The 12:00 rush:** sends all 20 customers' clicks at the instant the sale opens (timed by the server's clock). Each customer's tile then follows them **live** ("Paid", "Has a phone in cart", "In line, number N", "No phone now"), with what happened at the rush shown underneath, and the live line is listed below.
-- **Restart the sale:** choose when it opens and how long carts last (for example 20 seconds, to watch expiry and promotion quickly).
+- **Restart the sale:** choose when it opens and how long carts last (for example 20 seconds, to watch expiry and promotion quickly). A rush that is armed (waiting for the old opening time) is cancelled, so its clicks never land on the restarted sale.
 
 The countdown uses the **server's** time (sent with every sale response), not the browser's clock.
 
@@ -607,11 +616,13 @@ The countdown uses the **server's** time (sent with every sale response), not th
 
 ```
 README.md                         ← this file
+.github/workflows/ci.yml          server tests (Redis 7 + MongoDB 8), client tests + build
 flash-sale/
-├── docker-compose.yml            Redis 7: AOF everysec + noeviction
+├── docker-compose.yml            Redis 7: AOF everysec + noeviction; MongoDB 8 under the "full" profile
 ├── server/
 │   ├── src/
 │   │   ├── server.js             startup: connect, indexes, scripts, rebuild/sync, sweeper, reconciler, graceful shutdown
+│   │   │                         (idle keep-alive sockets closed at once; force-close after 5 s)
 │   │   ├── app.js                createApp({ redis, db, config }) — testable app factory
 │   │   ├── config.js             settings from the environment
 │   │   ├── errors.js             AppError(status, code, message, details)
@@ -629,9 +640,9 @@ flash-sale/
 │   │   ├── middleware/           auth · rateLimit · validate · idempotency · gatewaySignature · errorHandler
 │   │   └── payments/signature.js HMAC sign/verify with timestamp
 │   ├── scripts/                  seed · demo-20 · mock-gateway · load-test
-│   └── tests/                    13 suites, 128 tests (+ helpers/)
+│   └── tests/                    15 suites, 139 tests (+ helpers/)
 └── client/
-    └── src/                      App.jsx · api.js · hooks.js · format.js
+    └── src/                      App.jsx · api.js · hooks.js · format.js · rushTimer.js
         └── components/           LampRow · CartPanel · RushPanel
 ```
 
@@ -728,5 +739,7 @@ The system was planned first (architecture, alternatives, API, data model and te
 | F9 | Documentation |
 | F10 | Adversarial audit: 11 real bugs found by failing tests first, then fixed (partial Redis state, counter behind MongoDB after a restart, double payments, sweeper during a MongoDB outage, replayable callbacks, and more) |
 | F11 | Demo tiles follow each customer live |
+| F12 | This README |
+| F13 | Second audit: Redis clock in the reconciler and rebuild, orphan-hold guard, batched rebuild for huge lines, sold-count guard closes the reservation, accurate failure-callback conflicts, faster graceful shutdown, armed rush cancelled on restart, CI and an optional MongoDB container |
 
 From F3 onward each feature is on its own branch with a pull request; nothing was pushed directly to `main`.

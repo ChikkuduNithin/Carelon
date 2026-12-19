@@ -15,16 +15,31 @@ function createReservationService({ db, redis, logger = console }) {
 
   /**
    * Gives a held unit back (to waitlist #1, or to stock). Atomic in Redis.
-   * If someone was promoted, record their new hold in MongoDB.
-   * Returns the parsed Redis result.
+   * Then records in MongoDB: the released customer's final status (if given)
+   * and the promoted customer's new hold.
+   *
+   * options.expiredOnly  release only if the hold has really expired (sweeper)
+   * options.finalStatus  EXPIRED | CANCELLED | PAYMENT_FAILED for the released customer
    */
-  async function releaseHold(saleId, userId, reservationId) {
+  async function releaseHold(saleId, userId, reservationId, { expiredOnly = false, finalStatus } = {}) {
     const k = saleKeys(saleId);
     const r = await guardRedis(() =>
-      redis.releaseUnit(k.meta, k.stock, k.holds, k.holdIds, k.waitlist, k.seq, userId, reservationId, crypto.randomUUID())
+      redis.releaseUnit(
+        k.meta, k.stock, k.holds, k.holdIds, k.waitlist, k.seq,
+        userId, reservationId, crypto.randomUUID(), expiredOnly ? '1' : '0'
+      )
     );
     const [outcome, seq] = r;
     const result = { outcome, seq };
+    if (outcome === 'NOOP') return result;
+
+    if (finalStatus) {
+      try {
+        await repo.markReleased(saleId, userId, seq, finalStatus);
+      } catch (err) {
+        logger.error(`[release] ${userId} released but MongoDB status write failed: ${err.message}`);
+      }
+    }
 
     if (outcome === 'PROMOTED') {
       const [, , promotedUserId, promotedReservationId, expiresAtMs] = r;
@@ -162,7 +177,24 @@ function createReservationService({ db, redis, logger = console }) {
     return { status: 'RELEASED' };
   }
 
-  return { reserve, releaseHold, getMyStatus };
+  /**
+   * DELETE /api/reservations/:reservationId: the customer empties their cart.
+   * Idempotent: cancelling twice returns released:false the second time.
+   */
+  async function cancel(reservationId, userId) {
+    const doc = await repo.findByReservationId(reservationId);
+    if (!doc) throw new AppError(404, 'RESERVATION_NOT_FOUND', 'No such reservation');
+    if (doc.userId !== userId) throw new AppError(403, 'FORBIDDEN', 'This reservation belongs to another customer');
+
+    const r = await releaseHold(doc.saleId, userId, reservationId, { finalStatus: 'CANCELLED' });
+    return {
+      status: r.outcome === 'NOOP' ? doc.status : 'CANCELLED',
+      released: r.outcome !== 'NOOP',
+      ...(r.promotedUserId && { promotedUserId: r.promotedUserId }),
+    };
+  }
+
+  return { reserve, releaseHold, getMyStatus, cancel };
 }
 
 module.exports = { createReservationService };

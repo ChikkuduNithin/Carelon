@@ -44,7 +44,12 @@ function createReservationRepo(db) {
     markWaitlisted: (saleId, userId, seq) =>
       applyIfNewer(saleId, userId, seq, { status: 'WAITLISTED', waitlistSeq: seq }, ['reservationId', 'expiresAt']),
 
+    /** The hold ended without a purchase: EXPIRED, CANCELLED or PAYMENT_FAILED. */
+    markReleased: (saleId, userId, seq, status) =>
+      applyIfNewer(saleId, userId, seq, { status, releasedAt: new Date() }, ['expiresAt']),
+
     findBySaleAndUser: (saleId, userId) => reservations.findOne({ saleId, userId }),
+    findByReservationId: (reservationId) => reservations.findOne({ reservationId }),
   };
 }
 

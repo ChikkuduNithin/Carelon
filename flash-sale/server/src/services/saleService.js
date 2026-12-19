@@ -4,6 +4,7 @@ const { saleKeys } = require('../redis/keys');
 const { guardRedis, execResults } = require('../redis/guard');
 const { redisTimeToMs } = require('../redis/time');
 const { createSaleRepo } = require('../repositories/saleRepo');
+const { saleStateUnavailable, missingSaleError } = require('./saleState');
 
 /**
  * Body of POST /api/admin/sales.
@@ -97,11 +98,18 @@ function createSaleService({ db, redis }) {
 
     // 1) MongoDB first: the durable record, and its unique _id rejects duplicates (409).
     await repo.insert(sale);
-    // 2) Then Redis. If Redis is down, undo the MongoDB insert so the two stay in step.
+    // 2) Then Redis. If that fails, undo BOTH sides. The Redis write may have
+    //    been applied even though we got an error (e.g. the connection dropped
+    //    before the reply), so delete its keys too; otherwise a "live" sale
+    //    would exist in Redis with no MongoDB record behind it.
     try {
       await loadFreshIntoRedis(sale);
     } catch (err) {
-      await repo.deleteById(sale._id);
+      const k = saleKeys(sale._id);
+      await Promise.allSettled([
+        repo.deleteById(sale._id),
+        redis.del(k.meta, k.stock, k.holds, k.holdIds, k.waitlist, k.buyers, k.seq),
+      ]);
       throw err;
     }
     return getSale(sale._id);
@@ -118,14 +126,14 @@ function createSaleService({ db, redis }) {
       execResults(await redis.multi().hgetall(k.meta).get(k.stock).zcard(k.waitlist).time().exec())
     );
 
-    if (!meta || Object.keys(meta).length === 0) {
-      throw new AppError(404, 'SALE_NOT_FOUND', `Sale "${saleId}" not found`);
-    }
+    if (!meta || Object.keys(meta).length === 0) throw await missingSaleError(db, saleId);
+    // A missing stock key is lost state, NOT "zero left": never show SOLD_OUT for it.
+    if (stockRaw === null) throw saleStateUnavailable();
 
     const nowMs = redisTimeToMs(time);
     const startAtMs = Number(meta.startAtMs);
     const endAtMs = Number(meta.endAtMs);
-    const stock = Number(stockRaw || 0);
+    const stock = Number(stockRaw);
 
     return {
       saleId: meta.saleId,
@@ -204,27 +212,49 @@ function createSaleService({ db, redis }) {
     };
   }
 
+  /** Highest decision seq MongoDB has recorded for a sale (0 if none). */
+  async function maxSeqInMongo(saleId) {
+    const top = await db
+      .collection('reservations')
+      .find({ saleId }, { projection: { lastSeq: 1 } })
+      .sort({ lastSeq: -1 })
+      .limit(1)
+      .toArray();
+    return top[0]?.lastSeq || 0;
+  }
+
   /**
-   * Boot-time sync for every sale in MongoDB:
-   * - Redis state missing (fresh Redis, or Redis lost its data) -> full rebuild from MongoDB.
-   * - Redis state present -> refresh the settings only. NEVER touch live stock,
-   *   holds or the waitlist of a running sale just because an app server restarted.
+   * Heals one sale's Redis state; used at boot and by the reconciler.
+   * - meta or stock missing (fresh Redis, eviction, lost data) -> full rebuild from MongoDB.
+   * - state present -> refresh settings and make sure Redis's seq counter is not
+   *   BEHIND MongoDB (possible after an AOF restart that lost the last second).
+   *   NEVER touch live stock, holds or the waitlist of a running sale.
+   * Returns true if a full rebuild was needed.
    */
+  async function ensureRedisState(saleId) {
+    const k = saleKeys(saleId);
+    const present = await guardRedis(() => redis.exists(k.meta, k.stock));
+    if (present < 2) {
+      await rebuildRedisFromMongo(saleId);
+      return true;
+    }
+    const sale = await repo.findById(saleId);
+    const floor = await maxSeqInMongo(saleId);
+    await guardRedis(async () => {
+      await redis.hset(k.meta, toRedisMeta(sale));
+      await redis.raiseSeqFloor(k.seq, floor);
+    });
+    return false;
+  }
+
+  /** Boot-time sync for every sale in MongoDB. */
   async function syncAllToRedis() {
     const sales = await repo.findAll();
-    for (const sale of sales) {
-      const k = saleKeys(sale._id);
-      const exists = await guardRedis(() => redis.exists(k.meta));
-      if (exists) {
-        await guardRedis(() => redis.hset(k.meta, toRedisMeta(sale)));
-      } else {
-        await rebuildRedisFromMongo(sale._id);
-      }
-    }
+    for (const sale of sales) await ensureRedisState(sale._id);
     return sales.length;
   }
 
-  return { createSale, getSale, syncAllToRedis, rebuildRedisFromMongo };
+  return { createSale, getSale, syncAllToRedis, ensureRedisState, rebuildRedisFromMongo };
 }
 
 module.exports = { createSaleService, createSaleSchema, computeStatus };

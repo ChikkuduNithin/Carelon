@@ -14,6 +14,7 @@ function registerScripts(redis) {
   redis.defineCommand('reserveUnit', { numberOfKeys: 7, lua: read('reserve.lua') });
   redis.defineCommand('releaseUnit', { numberOfKeys: 6, lua: read('release.lua') });
   redis.defineCommand('confirmUnit', { numberOfKeys: 4, lua: read('confirm.lua') });
+  redis.defineCommand('raiseSeqFloor', { numberOfKeys: 1, lua: read('seq-floor.lua') });
 }
 
 module.exports = { registerScripts };

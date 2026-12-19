@@ -11,10 +11,13 @@
   Returns one of:
     {'RESERVED', reservationId, expiresAtMs, seq}
     {'ALREADY_RESERVED', reservationId, expiresAtMs}     same user clicked again: same hold back
+    {'HOLD_EXPIRED'}                                      their hold ran out; the sweeper frees it within ~1 s
     {'WAITLISTED', position, seq}
     {'ALREADY_WAITLISTED', position}
     {'NOT_STARTED', startAtMs} | {'ENDED', endAtMs}
-    {'ALREADY_PURCHASED'} | {'SOLD_OUT'} | {'SALE_NOT_FOUND'}
+    {'ALREADY_PURCHASED'} | {'SOLD_OUT'}
+    {'SALE_NOT_FOUND'}                                    no Redis state for this sale at all
+    {'STATE_MISSING'}                                     partial state (evicted/lost key): refuse, change nothing
 ]]
 local userId = ARGV[1]
 local newReservationId = ARGV[2]
@@ -23,12 +26,18 @@ local newReservationId = ARGV[2]
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 
-local meta = redis.call('HMGET', KEYS[1], 'startAtMs', 'endAtMs', 'holdTtlMs', 'maxWaitlist')
-if not meta[1] then
+if redis.call('EXISTS', KEYS[1]) == 0 then
   return {'SALE_NOT_FOUND'}
 end
+local meta = redis.call('HMGET', KEYS[1], 'startAtMs', 'endAtMs', 'holdTtlMs', 'maxWaitlist')
 local startAt, endAt = tonumber(meta[1]), tonumber(meta[2])
 local holdTtl, maxWaitlist = tonumber(meta[3]), tonumber(meta[4])
+local stockRaw = redis.call('GET', KEYS[2])
+-- Partial state (a key evicted or lost): refuse, BEFORE changing anything.
+-- Treating a missing stock key as 0 would silently waitlist everyone.
+if not (startAt and endAt and holdTtl and maxWaitlist and stockRaw) then
+  return {'STATE_MISSING'}
+end
 
 -- 1. Sale window. Requests before 12:00:00.000 are rejected, not queued,
 --    so clicking early gives no advantage.
@@ -43,6 +52,10 @@ end
 -- 3. Duplicate click / retry: return what this customer already has.
 local heldUntil = redis.call('ZSCORE', KEYS[3], userId)
 if heldUntil then
+  -- Expired but not swept yet: do not hand back a dead hold as if it were valid.
+  if tonumber(heldUntil) <= now then
+    return {'HOLD_EXPIRED'}
+  end
   return {'ALREADY_RESERVED', redis.call('HGET', KEYS[4], userId), tonumber(heldUntil)}
 end
 local rank = redis.call('ZRANK', KEYS[5], userId)
@@ -54,7 +67,7 @@ end
 local seq = redis.call('INCR', KEYS[7])
 
 -- 5. A unit is free: take it.
-local stock = tonumber(redis.call('GET', KEYS[2]) or '0')
+local stock = tonumber(stockRaw)
 if stock > 0 then
   redis.call('DECR', KEYS[2])
   local expiresAt = now + holdTtl

@@ -50,7 +50,7 @@ node scripts/mock-gateway.js fail <reservationId>     # signed "payment failed" 
 npm run load-test -- --users 1000 --procs 4           # multi-process proof, exits 1 on failure
 ```
 
-Tests: `cd server && npm test` (98 tests, needs Redis + MongoDB; uses Redis DB 1 and the `flashsale_test` database),
+Tests: `cd server && npm test` (128 tests, needs Redis + MongoDB; uses Redis DB 1 and the `flashsale_test` database),
 `cd client && npm test`.
 
 ---
@@ -128,15 +128,15 @@ Tests: `cd server && npm test` (98 tests, needs Redis + MongoDB; uses Redis DB 1
 ## API
 
 Errors always look like `{ "error": { "code", "message", "details?" } }`.
-Auth: customers send `Authorization: Bearer <userId>` (a **dev stub** standing in for JWT verification); admins send `X-Admin-Key`; the gateway signs with `X-Payment-Signature` (HMAC-SHA256 of the raw body).
+Auth: customers send `Authorization: Bearer <userId>` (a **dev stub** standing in for JWT verification); admins send `X-Admin-Key`; the gateway sends `X-Payment-Timestamp` (unix seconds) and `X-Payment-Signature` = HMAC-SHA256 of `"<timestamp>.<raw body>"`. Callbacks more than 5 minutes old are rejected (`401 SIGNATURE_EXPIRED`), so a captured callback cannot be replayed later.
 
 | Method & path | Auth | Purpose | Success | Errors |
 |---|---|---|---|---|
-| `GET /api/sales/:saleId` | public | sale info, status (`UPCOMING`, `ACTIVE`, `SOLD_OUT`, `ENDED`), stock, server time | 200 | 404 |
-| `POST /api/sales/:saleId/reserve` | customer | add to cart | 201 reserved · 200 already reserved · 202 waitlisted + position | 403 not started · 410 ended · 409 already purchased / sold out (waitlist full) · 429 · 503 |
+| `GET /api/sales/:saleId` | public | sale info, status (`UPCOMING`, `ACTIVE`, `SOLD_OUT`, `ENDED`), stock, server time | 200 | 404 unknown sale · 503 `SALE_STATE_UNAVAILABLE` (live state missing; retry) |
+| `POST /api/sales/:saleId/reserve` | customer | add to cart | 201 reserved · 200 already reserved · 202 waitlisted + position | 403 not started · 410 ended · 409 already purchased / sold out (waitlist full) / `HOLD_EXPIRED` (being passed on; retry) · 429 · 503 |
 | `GET /api/sales/:saleId/reservations/me` | customer | my status (polled by waitlisted customers) | 200 | 404 · 429 |
 | `DELETE /api/reservations/:reservationId` | customer (owner) | remove from cart | 200 `{released}` (idempotent) | 403 · 404 |
-| `POST /api/payments/confirm` | gateway HMAC + Idempotency-Key | payment succeeded | 200 `{orderId}` | 400 amount mismatch · 404 · 409 sold-count guard · 410 expired (refund) · 422 key reused |
+| `POST /api/payments/confirm` | gateway HMAC + Idempotency-Key | payment succeeded | 200 `{orderId}` | 400 amount mismatch · 401 bad or expired signature · 404 · 409 `DUPLICATE_PAYMENT` (reservation already paid by another payment; refund) / sold-count guard · 410 expired (refund) · 422 key reused |
 | `POST /api/payments/failure` | gateway HMAC + Idempotency-Key | payment failed → release | 200 `{released, promotedUserId?}` | 404 · 409 already paid |
 | `POST /api/admin/sales` | admin | schedule a sale | 201 | 400 · 409 exists |
 | `POST /api/admin/sales/:id/release-expired` | admin | run the expiry sweep now | 200 `{released, promoted}` | 404 |
@@ -157,6 +157,11 @@ Auth: customers send `Authorization: Bearer <userId>` (a **dev stub** standing i
 | **Redis loses its data** | On boot, or via `rebuild-cache`: stock, holds, waitlist (original order) and buyers are rebuilt from MongoDB. AOF (`everysec`) limits loss to about 1 s. | A hold made in the last second might be missing; that unit returns to stock. The MongoDB sold-count guard still blocks any oversell. |
 | **Payment arrives after the hold expired** | `410 RESERVATION_EXPIRED`, an order marked `REFUND_REQUIRED`, and the unit goes to waitlist #1 at once. | The 10-minute promise to the next customer is kept. A checkout-time hold extension would reduce this; it is deliberately left out of v1. |
 | **Duplicate clicks or retries** | Reserve: the same hold is returned. Payment: Idempotency-Key replay plus unique indexes. Release: the `reservationId` must match. | Every operation is safe to repeat. |
+| **Redis loses only SOME keys** (for example the stock key) | The scripts check that every key they need exists **before changing anything** and answer STATE_MISSING; the API returns `503 SALE_STATE_UNAVAILABLE`. The reconciler (and boot) rebuild the sale from MongoDB. | A missing stock key read as 0 would silently waitlist everybody. Refusing is safe; guessing is not. |
+| **Redis restarts behind MongoDB** (AOF lost the last second) | Boot and the reconciler raise the Redis arrival counter to at least the highest `lastSeq` in MongoDB. | Otherwise new writes would carry lower numbers than old ones and MongoDB would ignore them as stale. |
+| **Redis memory full** | `maxmemory-policy noeviction`: Redis refuses writes, the API fails closed with 503. | Eviction would silently delete stock or hold keys. |
+| **MongoDB down while carts expire** | The sweeper keeps the last known list of sales and keeps releasing (expiry is Redis-only work). | A database outage must not freeze phones in abandoned carts. |
+| **Two different payments for one reservation** | The first wins; the second gets `409 DUPLICATE_PAYMENT` with `refund: true`. One order, `soldCount` +1. | The unique index on `reservationId` decides; the loser is never reported as success. |
 | **Server restart** | Servers are stateless; holds live in Redis; the sweeper resumes. Several servers can sweep at once safely, because expiry is re-checked inside Lua. | |
 
 ---
@@ -215,6 +220,6 @@ flash-sale/
       routes/  middleware/     HTTP layer: auth, rate limit, idempotency, HMAC, validation
       db/                      connections and indexes
     scripts/                   seed, demo-20, mock-gateway, load-test
-    tests/                     98 tests incl. concurrency, fuzz, negative control
+    tests/                     128 tests incl. Lua branches, concurrency, failures, fuzz, negative control
   client/                      React + Vite demo (lamp board, cart, 12:00 rush)
 ```

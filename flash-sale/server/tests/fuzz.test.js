@@ -98,6 +98,7 @@ test(`fuzz: ${ROUNDS * OPS_PER_ROUND} random concurrent operations never break a
   // At the end, MongoDB must match Redis exactly: the reconciler finds nothing to repair.
   const reconciler = createReconciler({ db: ctx.db, redis: ctx.redis, graceMs: 0, logger: { log() {}, error() {} } });
   expect(await reconciler.reconcileSale(SALE)).toEqual({
+    rebuilt: false,
     holdsRecorded: 0,
     waitlistRecorded: 0,
     staleHoldsClosed: 0,

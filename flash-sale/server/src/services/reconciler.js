@@ -13,12 +13,15 @@ const { createReservationRepo } = require('../repositories/reservationRepo');
  * Redis wins for LIVE states (holds, waitlist). Records younger than `graceMs`
  * are skipped, because their MongoDB write may simply still be in flight.
  */
-function createReconciler({ db, redis, intervalMs = 60_000, graceMs = 30_000, logger = console }) {
+function createReconciler({ db, redis, ensureRedisState, intervalMs = 60_000, graceMs = 30_000, logger = console }) {
   const repo = createReservationRepo(db);
   let timer = null;
 
   async function reconcileSale(saleId) {
     const k = saleKeys(saleId);
+    // First make sure Redis has COMPLETE state (rebuild from MongoDB if a key
+    // was lost) and that its seq counter is not behind MongoDB.
+    const rebuilt = ensureRedisState ? await ensureRedisState(saleId) : false;
     const [holdsFlat, holdIds, waitFlat, buyers, seqRaw, holdTtlMs] = await guardRedis(async () =>
       execResults(
         await redis
@@ -36,7 +39,7 @@ function createReconciler({ db, redis, intervalMs = 60_000, graceMs = 30_000, lo
     // tagged with it can never overwrite a newer decision.
     const currentSeq = Number(seqRaw || 0);
     const now = Date.now();
-    const fixed = { holdsRecorded: 0, waitlistRecorded: 0, staleHoldsClosed: 0, unrecordedPurchases: 0 };
+    const fixed = { rebuilt, holdsRecorded: 0, waitlistRecorded: 0, staleHoldsClosed: 0, unrecordedPurchases: 0 };
 
     const docs = await db.collection('reservations').find({ saleId }).toArray();
     const docByUser = new Map(docs.map((d) => [d.userId, d]));

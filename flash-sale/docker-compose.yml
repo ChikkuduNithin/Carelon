@@ -6,7 +6,10 @@ services:
     container_name: flashsale-redis
     # appendonly + everysec: Redis writes every change to disk at most 1 second later,
     # so a crash loses at most ~1 s of holds (see README: "Redis data loss").
-    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    # noeviction: when memory is full Redis REFUSES writes (the app fails closed
+    # with 503) instead of silently evicting stock/hold keys. Eviction would
+    # corrupt allocation state; never use an LRU/LFU policy for this Redis.
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction"]
     ports:
       - "6379:6379"
     volumes:

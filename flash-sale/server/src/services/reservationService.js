@@ -4,6 +4,7 @@ const { saleKeys } = require('../redis/keys');
 const { guardRedis, execResults } = require('../redis/guard');
 const { redisTimeToMs } = require('../redis/time');
 const { createReservationRepo } = require('../repositories/reservationRepo');
+const { saleStateUnavailable, missingSaleError } = require('./saleState');
 
 const FINAL_STATUSES = new Set(['CONFIRMED', 'EXPIRED', 'PAYMENT_FAILED', 'CANCELLED', 'REFUND_REQUIRED']);
 
@@ -30,6 +31,7 @@ function createReservationService({ db, redis, logger = console }) {
       )
     );
     const [outcome, seq] = r;
+    if (outcome === 'STATE_MISSING') throw saleStateUnavailable();
     const result = { outcome, seq };
     if (outcome === 'NOOP') return result;
 
@@ -107,6 +109,9 @@ function createReservationService({ db, redis, logger = console }) {
         return { httpStatus: 202, body: { status: 'WAITLISTED', position } };
       }
 
+      case 'HOLD_EXPIRED':
+        throw new AppError(409, 'HOLD_EXPIRED', 'Your hold has expired. Its phone is being passed on; try again in a moment.');
+
       case 'ALREADY_WAITLISTED':
         return { httpStatus: 202, body: { status: 'WAITLISTED', position: r[1] } };
 
@@ -121,7 +126,9 @@ function createReservationService({ db, redis, logger = console }) {
       case 'SOLD_OUT':
         throw new AppError(409, 'SOLD_OUT', 'Sold out, and the waitlist is full');
       case 'SALE_NOT_FOUND':
-        throw new AppError(404, 'SALE_NOT_FOUND', `Sale "${saleId}" not found`);
+        throw await missingSaleError(db, saleId); // 404, or 503 if MongoDB has it but Redis lost it
+      case 'STATE_MISSING':
+        throw saleStateUnavailable();
       default:
         throw new Error(`Unexpected reserve outcome: ${outcome}`);
     }
@@ -150,7 +157,7 @@ function createReservationService({ db, redis, logger = console }) {
           .exec()
       )
     );
-    if (!metaExists) throw new AppError(404, 'SALE_NOT_FOUND', `Sale "${saleId}" not found`);
+    if (!metaExists) throw await missingSaleError(db, saleId);
     const nowMs = redisTimeToMs(time);
 
     if (heldUntil !== null) {

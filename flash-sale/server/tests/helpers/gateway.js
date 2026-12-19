@@ -3,13 +3,18 @@ const request = require('supertest');
 const config = require('../../src/config');
 const { sign } = require('../../src/payments/signature');
 
-/** Sends a correctly signed gateway callback, like the real gateway would. */
-function gatewayCall(app, path, payload, { idempotencyKey = crypto.randomUUID(), signature } = {}) {
+/**
+ * Sends a correctly signed gateway callback, like the real gateway would.
+ * Override `timestamp` / `signature` to simulate attacks.
+ */
+function gatewayCall(app, path, payload, { idempotencyKey = crypto.randomUUID(), signature, timestamp } = {}) {
   const raw = JSON.stringify(payload);
+  const ts = String(timestamp ?? Math.floor(Date.now() / 1000));
   const req = request(app)
     .post(`/api/payments/${path}`)
     .set('Content-Type', 'application/json')
-    .set('X-Payment-Signature', signature ?? sign(config.paymentWebhookSecret, raw));
+    .set('X-Payment-Timestamp', ts)
+    .set('X-Payment-Signature', signature ?? sign(config.paymentWebhookSecret, ts, raw));
   if (idempotencyKey) req.set('Idempotency-Key', idempotencyKey);
   return req.send(raw);
 }

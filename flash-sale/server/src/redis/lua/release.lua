@@ -12,6 +12,7 @@
         4 expiredOnly ('1' = release ONLY if the hold has really expired; used by the sweeper)
 
   Returns one of:
+    {'STATE_MISSING'}                            meta or stock key missing: nothing changed
     {'NOOP'}                                     no such hold (already released, paid, wrong id, or not expired yet)
     {'RELEASED', seq}                            unit returned to stock
     {'PROMOTED', seq, promotedUserId, promotedReservationId, expiresAtMs}
@@ -20,6 +21,15 @@ local userId = ARGV[1]
 
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+
+-- Validate state BEFORE any change: with meta or stock missing we cannot
+-- decide between "promote" and "return to stock" (and INCR on a missing
+-- stock key would invent a stock of 1).
+local meta = redis.call('HMGET', KEYS[1], 'endAtMs', 'holdTtlMs')
+local endAt, holdTtl = tonumber(meta[1]), tonumber(meta[2])
+if not (endAt and holdTtl) or redis.call('EXISTS', KEYS[2]) == 0 then
+  return {'STATE_MISSING'}
+end
 
 -- Only the CURRENT hold can be released. A late or replayed call carrying an
 -- old reservationId does nothing. This makes release safe to call many times.
@@ -38,8 +48,6 @@ redis.call('ZREM', KEYS[3], userId)
 redis.call('HDEL', KEYS[4], userId)
 
 local seq = redis.call('INCR', KEYS[6])
-local meta = redis.call('HMGET', KEYS[1], 'endAtMs', 'holdTtlMs')
-local endAt, holdTtl = tonumber(meta[1]), tonumber(meta[2])
 
 -- Hand the unit to the head of the waitlist (only while the sale is running).
 if now < endAt then

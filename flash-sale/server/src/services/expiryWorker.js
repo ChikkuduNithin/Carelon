@@ -35,28 +35,47 @@ function createExpiryWorker({ db, redis, reservationService, intervalMs = 1000, 
       if (expiredUsers.length === 0) break;
 
       const reservationIds = await guardRedis(() => redis.hmget(k.holdIds, ...expiredUsers));
+      let releasedThisBatch = 0;
       for (let i = 0; i < expiredUsers.length; i += 1) {
-        if (!reservationIds[i]) continue;
+        if (!reservationIds[i]) continue; // corrupted entry with no reservation id: skip, never loop on it
         const r = await reservationService.releaseHold(saleId, expiredUsers[i], reservationIds[i], {
           expiredOnly: true,
           finalStatus: 'EXPIRED',
         });
-        if (r.outcome !== 'NOOP') released += 1;
+        if (r.outcome !== 'NOOP') releasedThisBatch += 1;
         if (r.outcome === 'PROMOTED') promoted += 1;
       }
-      if (expiredUsers.length < BATCH) break;
+      released += releasedThisBatch;
+      // Stop when the batch was the last one, OR when it freed nothing: the same
+      // unreleasable entries would come back forever (the next tick retries).
+      if (expiredUsers.length < BATCH || releasedThisBatch === 0) break;
     }
     return { released, promoted };
   }
 
+  /**
+   * Sales to sweep. Expiry is Redis-only work, so a MongoDB outage must not
+   * stop it: if the lookup fails, keep using the last list we got.
+   */
+  let knownSaleIds = [];
+  async function recentSaleIds() {
+    try {
+      const sales = await db
+        .collection('sales')
+        .find({ endAt: { $gt: new Date(Date.now() - SWEEP_AFTER_END_MS) } }, { projection: { _id: 1 } })
+        .toArray();
+      knownSaleIds = sales.map((s) => s._id);
+    } catch (err) {
+      logger.error(`[expiry] sale lookup failed, using last known list: ${err.message}`);
+    }
+    return knownSaleIds;
+  }
+
   /** One pass over every recent sale. */
   async function sweepAll() {
-    const sales = await db
-      .collection('sales')
-      .find({ endAt: { $gt: new Date(Date.now() - SWEEP_AFTER_END_MS) } }, { projection: { _id: 1 } })
-      .toArray();
+    const saleIds = await recentSaleIds();
     const total = { released: 0, promoted: 0 };
-    for (const { _id } of sales) {
+    for (const _id of saleIds) {
       const r = await sweepSale(_id);
       total.released += r.released;
       total.promoted += r.promoted;

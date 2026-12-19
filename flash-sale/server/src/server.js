@@ -27,8 +27,14 @@ async function main() {
     console.log(`Flash sale server listening on http://localhost:${config.port}`);
   });
 
-  // Graceful shutdown: stop taking requests, then close connections.
+  // Graceful shutdown: stop taking requests, let in-flight ones finish, then
+  // close the stores. The React client polls over HTTP keep-alive, so idle
+  // sockets would keep server.close() waiting: close them now, and force-close
+  // everything if in-flight requests have not finished within 5 s.
+  let shuttingDown = false;
   const shutdown = (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log(`${signal} received, shutting down...`);
     expiryWorker.stop();
     reconciler.stop();
@@ -36,6 +42,12 @@ async function main() {
       await Promise.allSettled([redis.quit(), mongoClient.close()]);
       process.exit(0);
     });
+    server.closeIdleConnections?.();
+    setTimeout(() => {
+      console.error('Shutdown timed out after 5 s; closing remaining connections');
+      server.closeAllConnections?.();
+      process.exit(1);
+    }, 5000).unref();
   };
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));

@@ -1,5 +1,6 @@
 const { saleKeys } = require('../redis/keys');
 const { guardRedis, execResults } = require('../redis/guard');
+const { redisTimeToMs } = require('../redis/time');
 const { createReservationRepo } = require('../repositories/reservationRepo');
 
 /**
@@ -22,7 +23,7 @@ function createReconciler({ db, redis, ensureRedisState, intervalMs = 60_000, gr
     // First make sure Redis has COMPLETE state (rebuild from MongoDB if a key
     // was lost) and that its seq counter is not behind MongoDB.
     const rebuilt = ensureRedisState ? await ensureRedisState(saleId) : false;
-    const [holdsFlat, holdIds, waitFlat, buyers, seqRaw, holdTtlMs] = await guardRedis(async () =>
+    const [holdsFlat, holdIds, waitFlat, buyers, seqRaw, holdTtlMs, time] = await guardRedis(async () =>
       execResults(
         await redis
           .multi()
@@ -32,14 +33,21 @@ function createReconciler({ db, redis, ensureRedisState, intervalMs = 60_000, gr
           .hgetall(k.buyers)
           .get(k.seq)
           .hget(k.meta, 'holdTtlMs')
+          .time()
           .exec()
       )
     );
     // Any decision Redis makes from now on gets a seq ABOVE this one, so writes
     // tagged with it can never overwrite a newer decision.
     const currentSeq = Number(seqRaw || 0);
-    const now = Date.now();
-    const fixed = { rebuilt, holdsRecorded: 0, waitlistRecorded: 0, staleHoldsClosed: 0, unrecordedPurchases: 0 };
+    // Two clocks, each compared only with timestamps from the SAME clock, so
+    // skew between this app server and Redis cannot make the grace check fire
+    // early or late:
+    //  - Redis-derived times (hold expiry, heldSince) vs Redis TIME;
+    //  - MongoDB `updatedAt` (written by Node via applyIfNewer) vs Node's clock.
+    const redisNowMs = redisTimeToMs(time);
+    const nodeNowMs = Date.now();
+    const fixed = { rebuilt, holdsRecorded: 0, waitlistRecorded: 0, staleHoldsClosed: 0, unrecordedPurchases: 0, orphanHoldsSkipped: 0 };
 
     const docs = await db.collection('reservations').find({ saleId }).toArray();
     const docByUser = new Map(docs.map((d) => [d.userId, d]));
@@ -50,7 +58,15 @@ function createReconciler({ db, redis, ensureRedisState, intervalMs = 60_000, gr
       const expiresAtMs = Number(holdsFlat[i + 1]);
       const heldSince = expiresAtMs - Number(holdTtlMs);
       const doc = docByUser.get(userId);
-      if (now - heldSince < graceMs) continue;
+      if (redisNowMs - heldSince < graceMs) continue;
+      // A corrupted hold with no reservation id cannot be recorded: writing
+      // reservationId null/undefined would collide on the sparse unique index.
+      // The expiry sweeper removes such entries; just report it here.
+      if (!holdIds[userId]) {
+        logger.error(`[reconcile] ${saleId}/${userId}: hold in Redis has no reservation id; skipped`);
+        fixed.orphanHoldsSkipped += 1;
+        continue;
+      }
       if (doc && doc.status === 'RESERVED' && doc.reservationId === holdIds[userId]) continue;
       if (await repo.markReserved(saleId, userId, currentSeq, { reservationId: holdIds[userId], expiresAt: new Date(expiresAtMs) })) {
         fixed.holdsRecorded += 1;
@@ -68,7 +84,7 @@ function createReconciler({ db, redis, ensureRedisState, intervalMs = 60_000, gr
 
     // c) MongoDB says RESERVED, but Redis no longer holds that unit for them.
     for (const doc of docs) {
-      if (doc.status !== 'RESERVED' || now - doc.updatedAt.getTime() < graceMs) continue;
+      if (doc.status !== 'RESERVED' || nodeNowMs - doc.updatedAt.getTime() < graceMs) continue;
       if (holdIds[doc.userId] === doc.reservationId) continue;
       if (buyers[doc.userId] === doc.reservationId) {
         // Paid in Redis, order not yet written. The gateway's retry finishes it; flag it for operators.

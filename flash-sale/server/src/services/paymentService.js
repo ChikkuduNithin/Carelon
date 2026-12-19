@@ -98,10 +98,13 @@ function createPaymentService({ db, redis, reservationService, logger = console 
       // Redis (they could never try again). The unit is NOT returned to stock:
       // MongoDB says everything is sold, so Redis was over-counting.
       await guardRedis(() => redis.hdel(k.buyers, userId));
-      await orders.createOnce({
+      const refundOrder = await orders.createOnce({
         saleId, userId, reservationId, paymentRef, amount,
         status: 'REFUND_REQUIRED', reason: 'SOLD_COUNT_GUARD',
       });
+      // Close the reservation now (terminal), instead of leaving it RESERVED
+      // until the reconciler eventually marks it EXPIRED.
+      await reservations.markRefundRequired(reservationId, refundOrder._id);
       throw new AppError(409, 'SOLD_COUNT_GUARD', 'All units are already sold. A refund is required.', { refund: true });
     }
 
@@ -117,8 +120,21 @@ function createPaymentService({ db, redis, reservationService, logger = console 
   async function fail({ reservationId }) {
     const reservation = await reservations.findByReservationId(reservationId);
     if (!reservation) throw new AppError(404, 'RESERVATION_NOT_FOUND', 'No such reservation');
-    if (await orders.findByReservationId(reservationId)) {
-      throw new AppError(409, 'ALREADY_PAID', 'This reservation already has a payment recorded');
+    const existingOrder = await orders.findByReservationId(reservationId);
+    if (existingOrder?.status === 'CONFIRMED') {
+      throw new AppError(409, 'ALREADY_PAID', 'This reservation already has a payment recorded', {
+        orderId: existingOrder._id,
+      });
+    }
+    if (existingOrder) {
+      // A payment arrived but could not buy a unit (hold expired, released, or
+      // the sold-count guard): nothing is held, and that charge is owed a refund.
+      // It was NOT a successful purchase, so do not say "paid".
+      throw new AppError(409, 'REFUND_REQUIRED', 'This reservation has no unit; its earlier payment is being refunded', {
+        orderId: existingOrder._id,
+        reason: existingOrder.reason,
+        refund: true,
+      });
     }
 
     const r = await reservationService.releaseHold(reservation.saleId, reservation.userId, reservationId, {

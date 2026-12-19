@@ -193,11 +193,24 @@ describe('payment fails', () => {
     await expectInvariant(ctx.redis, SALE);
   });
 
-  test('a failure callback after a successful payment is refused (409)', async () => {
+  test('a failure callback after a successful payment is refused (409 ALREADY_PAID)', async () => {
     await createSale();
     const { body } = await reserve('u1');
     await pay(ctx.app, body.reservationId).expect(200);
-    expect((await payFail(ctx.app, body.reservationId)).status).toBe(409);
+    const res = await payFail(ctx.app, body.reservationId);
+    expect([res.status, res.body.error.code]).toEqual([409, 'ALREADY_PAID']);
+  });
+
+  test('[audit] a failure callback after a REFUNDED payment says REFUND_REQUIRED, not ALREADY_PAID', async () => {
+    await createSale({ holdTtlSec: 1 });
+    const { body } = await reserve('u1');
+    await sleep(1100);
+    await pay(ctx.app, body.reservationId).expect(410); // too late: refund order recorded
+
+    const res = await payFail(ctx.app, body.reservationId);
+    expect(res.status).toBe(409);
+    expect(res.body.error).toMatchObject({ code: 'REFUND_REQUIRED', details: { refund: true, reason: 'EXPIRED' } });
+    expect(res.body.error.message).not.toMatch(/already has a payment recorded/);
   });
 });
 
@@ -246,5 +259,22 @@ describe('defence in depth: the MongoDB sold-count guard', () => {
     expect(await orders().findOne({ reservationId: body.reservationId })).toMatchObject({ status: 'REFUND_REQUIRED' });
     // [audit] the refunded customer is not left marked as a buyer in Redis (they could never retry).
     expect(await ctx.redis.hexists(saleKeys(SALE).buyers, 'u1')).toBe(0);
+  });
+
+  test('[audit] the guarded reservation is closed at once as REFUND_REQUIRED (not left RESERVED for the reconciler)', async () => {
+    await createSale({ totalStock: 1 });
+    const { body } = await reserve('u1');
+    await ctx.db.collection('sales').updateOne({ _id: SALE }, { $set: { soldCount: 1 } });
+    await pay(ctx.app, body.reservationId).expect(409);
+
+    const order = await orders().findOne({ reservationId: body.reservationId });
+    const resv = await ctx.db.collection('reservations').findOne({ reservationId: body.reservationId });
+    expect(resv).toMatchObject({ status: 'REFUND_REQUIRED', orderId: order._id });
+    expect(resv.expiresAt).toBeUndefined();
+    expect((await me('u1')).body).toEqual({ status: 'REFUND_REQUIRED', reservationId: body.reservationId, orderId: order._id });
+
+    // And a later failure callback for it is answered accurately.
+    const res = await payFail(ctx.app, body.reservationId);
+    expect([res.status, res.body.error.code, res.body.error.details.reason]).toEqual([409, 'REFUND_REQUIRED', 'SOLD_COUNT_GUARD']);
   });
 });

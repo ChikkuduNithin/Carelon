@@ -55,6 +55,19 @@ function createReservationRepo(db) {
         { $set: { status: 'CONFIRMED', orderId, confirmedAt: new Date(), updatedAt: new Date() }, $unset: { expiresAt: '' } }
       ),
 
+    /**
+     * Charged but no unit (e.g. the MongoDB sold-count guard refused the sale):
+     * terminal, the customer is owed a refund. Never overwrites a CONFIRMED purchase.
+     */
+    markRefundRequired: (reservationId, orderId) =>
+      reservations.updateOne(
+        { reservationId, status: { $ne: 'CONFIRMED' } },
+        {
+          $set: { status: 'REFUND_REQUIRED', orderId, releasedAt: new Date(), updatedAt: new Date() },
+          $unset: { expiresAt: '' },
+        }
+      ),
+
     findBySaleAndUser: (saleId, userId) => reservations.findOne({ saleId, userId }),
     findByReservationId: (reservationId) => reservations.findOne({ reservationId }),
   };

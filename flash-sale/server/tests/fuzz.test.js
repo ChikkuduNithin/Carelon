@@ -103,6 +103,7 @@ test(`fuzz: ${ROUNDS * OPS_PER_ROUND} random concurrent operations never break a
     waitlistRecorded: 0,
     staleHoldsClosed: 0,
     unrecordedPurchases: 0,
+    orphanHoldsSkipped: 0,
   });
 
   // Sanity: the run really exercised every kind of operation.

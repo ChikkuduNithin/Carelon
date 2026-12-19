@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api.js';
 import { customerName } from '../format.js';
+import { waitForOpen } from '../rushTimer.js';
 
 const CUSTOMERS = Array.from({ length: 20 }, (_, i) => `u${i + 1}`);
 
@@ -32,13 +33,26 @@ export default function RushPanel({ sale, serverOffset, board }) {
   const { waitlist } = board;
   const [results, setResults] = useState(null);
   const [phase, setPhase] = useState('idle'); // idle | armed | sending
+  const armed = useRef(null); // AbortController of the pending (armed) rush
+
+  // "Restart sale" gives the sale a new startAt, and unmounting ends the panel:
+  // either way an armed rush belongs to the OLD sale. Cancel it so its clicks
+  // are never sent to the new one.
+  useEffect(() => () => armed.current?.abort(), [sale.startAt]);
 
   const rush = async () => {
     setResults(null);
     const waitMs = new Date(sale.startAt) - (Date.now() + serverOffset);
     if (waitMs > 0) {
+      const ctrl = new AbortController();
+      armed.current = ctrl;
       setPhase('armed');
-      await new Promise((r) => setTimeout(r, waitMs + 30));
+      const opened = await waitForOpen(waitMs + 30, ctrl.signal);
+      if (armed.current === ctrl) armed.current = null;
+      if (!opened) {
+        setPhase('idle');
+        return;
+      }
     }
     setPhase('sending');
     const all = await Promise.all(CUSTOMERS.map(async (u) => ({ user: u, ...(await api.reserve(u)) })));

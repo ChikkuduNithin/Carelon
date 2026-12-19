@@ -7,6 +7,8 @@ const { adminRouter } = require('./routes/admin');
 const { createSaleService } = require('./services/saleService');
 const { createReservationService } = require('./services/reservationService');
 const { createExpiryWorker } = require('./services/expiryWorker');
+const { createPaymentService } = require('./services/paymentService');
+const { paymentsRouter } = require('./routes/payments');
 const { notFound, errorHandler } = require('./middleware/errorHandler');
 
 /**
@@ -19,19 +21,22 @@ function createApp({ redis, db, config = defaultConfig }) {
   const saleService = createSaleService({ db, redis });
   const reservationService = createReservationService({ db, redis });
   const expiryWorker = createExpiryWorker({ db, redis, reservationService, intervalMs: config.sweepIntervalMs });
+  const paymentService = createPaymentService({ db, redis, reservationService });
 
   const app = express();
-  app.use(express.json({ limit: '10kb' }));
+  // Keep the raw bytes too: payment signatures are computed over the exact body.
+  app.use(express.json({ limit: '10kb', verify: (req, res, buf) => { req.rawBody = buf; } }));
 
   app.use(healthRouter({ redis, db }));
   app.use('/api/sales', salesRouter({ saleService, reservationService }));
   app.use('/api/reservations', reservationsRouter({ reservationService }));
+  app.use('/api/payments', paymentsRouter({ paymentService, redis, webhookSecret: config.paymentWebhookSecret }));
   app.use('/api/admin', adminRouter({ saleService, expiryWorker, adminKey: config.adminKey }));
 
   app.use(notFound);
   app.use(errorHandler);
 
-  app.locals.services = { saleService, reservationService, expiryWorker };
+  app.locals.services = { saleService, reservationService, expiryWorker, paymentService };
   return app;
 }
 

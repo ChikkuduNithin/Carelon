@@ -4,18 +4,32 @@ import { customerName } from '../format.js';
 
 const CUSTOMERS = Array.from({ length: 20 }, (_, i) => `u${i + 1}`);
 
-const RESULT_TEXT = {
-  201: 'Got a phone',
-  200: 'Already had one',
-  202: 'In line',
-};
+/**
+ * Where a customer stands RIGHT NOW, from the live board (refreshed every few
+ * seconds), so the tiles always agree with the "Waiting in line" list.
+ */
+function liveStatus(user, board) {
+  if (board.buyers.includes(user)) return { tone: 'paid', text: 'Paid' };
+  if (board.held.some((h) => h.userId === user)) return { tone: 'won', text: 'Has a phone in cart' };
+  const place = board.waitlist.indexOf(user);
+  if (place >= 0) return { tone: 'line', text: `In line, number ${place + 1}` };
+  return { tone: 'no', text: 'No phone now' };
+}
+
+/** What happened to this customer's click during the rush (never changes). */
+function rushText(r) {
+  if (r.status === 202) return `line #${r.body.position}`;
+  if (r.status === 201 || r.status === 200) return 'got a phone';
+  return r.body.error?.message || 'turned away';
+}
 
 /**
  * The use case itself: 20 customers press "Add to cart" at the same instant.
  * If the sale has not opened yet, the clicks are sent the moment it opens
- * (timed by the SERVER's clock).
+ * (timed by the SERVER's clock). Each tile then follows that customer live.
  */
-export default function RushPanel({ sale, serverOffset, waitlist }) {
+export default function RushPanel({ sale, serverOffset, board }) {
+  const { waitlist } = board;
   const [results, setResults] = useState(null);
   const [phase, setPhase] = useState('idle'); // idle | armed | sending
 
@@ -52,14 +66,16 @@ export default function RushPanel({ sale, serverOffset, waitlist }) {
             {results.length - won - lined > 0 && `, ${results.length - won - lined} were turned away`}.
           </p>
           <ul className="rush__grid">
-            {results.map((r) => (
-              <li key={r.user} className={`tile tile--${r.status === 201 || r.status === 200 ? 'won' : r.status === 202 ? 'line' : 'no'}`}>
-                <span className="tile__who">{customerName(r.user)}</span>
-                <span className="tile__what">
-                  {r.status === 202 ? `In line, number ${r.body.position}` : RESULT_TEXT[r.status] || r.body.error?.message}
-                </span>
-              </li>
-            ))}
+            {results.map((r) => {
+              const now = liveStatus(r.user, board);
+              return (
+                <li key={r.user} className={`tile tile--${now.tone}`}>
+                  <span className="tile__who">{customerName(r.user)}</span>
+                  <span className="tile__what">{now.text}</span>
+                  <span className="tile__was">At the rush: {rushText(r)}</span>
+                </li>
+              );
+            })}
           </ul>
         </>
       )}

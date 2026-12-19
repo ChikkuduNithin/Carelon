@@ -78,7 +78,7 @@ export default function App() {
           <LampRow total={sale.totalStock} board={board} serverNow={serverNow} holdMs={sale.holdTtlSec * 1000} />
           <main className="columns">
             <CartPanel sale={sale} serverNow={serverNow} />
-            <RushPanel sale={sale} serverOffset={serverOffset} waitlist={board.waitlist} />
+            <RushPanel sale={sale} serverOffset={serverOffset} board={board} />
           </main>
         </>
       )}

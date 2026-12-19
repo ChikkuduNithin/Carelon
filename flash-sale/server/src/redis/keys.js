@@ -14,7 +14,7 @@ function saleKeys(saleId) {
     holds: `${prefix}:holds`, //       ZSET   userId -> hold expiry (ms)        [F2]
     holdIds: `${prefix}:holdIds`, //   HASH   userId -> reservationId           [F2]
     waitlist: `${prefix}:waitlist`, // ZSET   userId -> arrival sequence        [F2]
-    buyers: `${prefix}:buyers`, //     SET    userIds who paid                  [F5]
+    buyers: `${prefix}:buyers`, //     HASH   userId -> paid reservationId      [F5]
     seq: `${prefix}:seq`, //           STRING arrival counter                   [F2]
   };
 }

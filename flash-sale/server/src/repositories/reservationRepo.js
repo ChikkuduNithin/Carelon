@@ -44,7 +44,19 @@ function createReservationRepo(db) {
     markWaitlisted: (saleId, userId, seq) =>
       applyIfNewer(saleId, userId, seq, { status: 'WAITLISTED', waitlistSeq: seq }, ['reservationId', 'expiresAt']),
 
+    /** The hold ended without a purchase: EXPIRED, CANCELLED or PAYMENT_FAILED. */
+    markReleased: (saleId, userId, seq, status) =>
+      applyIfNewer(saleId, userId, seq, { status, releasedAt: new Date() }, ['expiresAt']),
+
+    /** Paid. CONFIRMED is final (nothing can come after it), so no seq check is needed. */
+    markConfirmed: (reservationId, orderId) =>
+      reservations.updateOne(
+        { reservationId },
+        { $set: { status: 'CONFIRMED', orderId, confirmedAt: new Date(), updatedAt: new Date() }, $unset: { expiresAt: '' } }
+      ),
+
     findBySaleAndUser: (saleId, userId) => reservations.findOne({ saleId, userId }),
+    findByReservationId: (reservationId) => reservations.findOne({ reservationId }),
   };
 }
 

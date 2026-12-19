@@ -1,6 +1,6 @@
 --[[
   release.lua: give a held unit back. Used when a hold expires, a payment
-  fails, a customer cancels, or (F2) to undo a reservation MongoDB could not record.
+  fails, a customer cancels, or to undo a reservation MongoDB could not record.
 
   Atomic, like reserve.lua. The freed unit goes STRAIGHT to the first person on
   the waitlist inside this same script, so a brand-new request can never
@@ -9,25 +9,35 @@
   KEYS: 1 meta  2 stock  3 holds  4 holdIds  5 waitlist  6 seq
   ARGV: 1 userId  2 reservationId (must match the current hold)
         3 promotedReservationId (fresh UUID from Node; used only if someone is promoted)
+        4 expiredOnly ('1' = release ONLY if the hold has really expired; used by the sweeper)
 
   Returns one of:
-    {'NOOP'}                                     no such hold (already released, paid, or wrong id)
+    {'NOOP'}                                     no such hold (already released, paid, wrong id, or not expired yet)
     {'RELEASED', seq}                            unit returned to stock
     {'PROMOTED', seq, promotedUserId, promotedReservationId, expiresAtMs}
 ]]
 local userId = ARGV[1]
+
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 
 -- Only the CURRENT hold can be released. A late or replayed call carrying an
 -- old reservationId does nothing. This makes release safe to call many times.
 if redis.call('HGET', KEYS[4], userId) ~= ARGV[2] then
   return {'NOOP'}
 end
+-- The sweeper re-checks expiry HERE, inside the atomic script, not in Node,
+-- so it can never release a hold that is still valid.
+if ARGV[4] == '1' then
+  local heldUntil = tonumber(redis.call('ZSCORE', KEYS[3], userId))
+  if heldUntil and heldUntil > now then
+    return {'NOOP'}
+  end
+end
 redis.call('ZREM', KEYS[3], userId)
 redis.call('HDEL', KEYS[4], userId)
 
 local seq = redis.call('INCR', KEYS[6])
-local t = redis.call('TIME')
-local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local meta = redis.call('HMGET', KEYS[1], 'endAtMs', 'holdTtlMs')
 local endAt, holdTtl = tonumber(meta[1]), tonumber(meta[2])
 

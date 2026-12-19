@@ -45,9 +45,10 @@ describe('GET /health', () => {
     await deadClient.close();
   });
 
-  test('unknown route returns the standard error shape', async () => {
+  test('unknown API route returns the standard error shape', async () => {
+    // (Unknown non-API paths are served the React app when client/dist exists.)
     const app = createApp({ redis, db: mongo.db });
-    const res = await request(app).get('/nope');
+    const res = await request(app).get('/api/nope');
     expect(res.status).toBe(404);
     expect(res.body.error.code).toBe('NOT_FOUND');
   });

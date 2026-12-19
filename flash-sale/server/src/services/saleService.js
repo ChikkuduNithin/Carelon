@@ -2,6 +2,7 @@ const { z } = require('zod');
 const { AppError } = require('../errors');
 const { saleKeys } = require('../redis/keys');
 const { guardRedis, execResults } = require('../redis/guard');
+const { redisTimeToMs } = require('../redis/time');
 const { createSaleRepo } = require('../repositories/saleRepo');
 
 /**
@@ -52,11 +53,6 @@ function computeStatus({ nowMs, startAtMs, endAtMs, stock }) {
   if (nowMs >= endAtMs) return 'ENDED';
   if (stock <= 0) return 'SOLD_OUT';
   return 'ACTIVE';
-}
-
-/** Redis TIME returns [seconds, microseconds] as strings. */
-function redisTimeToMs([sec, micro]) {
-  return Number(sec) * 1000 + Math.floor(Number(micro) / 1000);
 }
 
 function createSaleService({ db, redis }) {
@@ -152,30 +148,83 @@ function createSaleService({ db, redis }) {
   }
 
   /**
-   * Boot-time sync: makes sure every sale in MongoDB has its settings in Redis.
-   * - meta is always rewritten (MongoDB holds the configuration).
-   * - stock is set ONLY IF MISSING (NX): a restarted app server must never
-   *   reset the live stock of a running sale. Full recovery after Redis data
-   *   loss (holds, waitlist) is the rebuild-cache feature (F6).
+   * DISASTER RECOVERY: rebuild one sale's entire Redis state from MongoDB,
+   * e.g. after Redis restarted and lost its data.
+   *   buyers   <- reservations CONFIRMED
+   *   holds    <- reservations RESERVED whose expiry is still in the future
+   *   waitlist <- reservations WAITLISTED, in original arrival order
+   *   stock    =  totalStock - bought - held
+   *   seq      =  highest seq MongoDB has seen (new decisions continue above it)
+   * Written in one MULTI, so no request sees a half-rebuilt sale.
+   *
+   * MongoDB can lag Redis by a moment, so a hold made in the last instant
+   * before the crash may be missing. That unit simply returns to stock; the
+   * MongoDB sold-count guard still makes an oversell impossible.
+   */
+  async function rebuildRedisFromMongo(saleId) {
+    const sale = await repo.findById(saleId);
+    if (!sale) throw new AppError(404, 'SALE_NOT_FOUND', `Sale "${saleId}" not found`);
+    const docs = await db.collection('reservations').find({ saleId }).toArray();
+    const now = Date.now();
+
+    const buyers = docs.filter((d) => d.status === 'CONFIRMED');
+    let holds = docs
+      .filter((d) => d.status === 'RESERVED' && d.expiresAt && d.expiresAt.getTime() > now)
+      .sort((a, b) => a.lastSeq - b.lastSeq);
+    const waitlist = docs.filter((d) => d.status === 'WAITLISTED').sort((a, b) => a.waitlistSeq - b.waitlistSeq);
+
+    const sold = Math.max(buyers.length, sale.soldCount);
+    const room = Math.max(0, sale.totalStock - sold);
+    if (holds.length > room) {
+      // Should not happen; if it does, keep the EARLIEST holds (FCFS) and log it.
+      console.error(`[rebuild] ${saleId}: ${holds.length} holds but only ${room} units left; keeping the earliest`);
+      holds = holds.slice(0, room);
+    }
+    const maxSeq = Math.max(0, ...docs.map((d) => d.lastSeq || 0), ...docs.map((d) => d.waitlistSeq || 0));
+
+    const k = saleKeys(saleId);
+    const tx = redis
+      .multi()
+      .del(k.meta, k.stock, k.holds, k.holdIds, k.waitlist, k.buyers, k.seq)
+      .hset(k.meta, toRedisMeta(sale))
+      .set(k.stock, room - holds.length)
+      .set(k.seq, maxSeq);
+    for (const h of holds) tx.zadd(k.holds, h.expiresAt.getTime(), h.userId).hset(k.holdIds, h.userId, h.reservationId);
+    for (const w of waitlist) tx.zadd(k.waitlist, w.waitlistSeq, w.userId);
+    for (const b of buyers) tx.hset(k.buyers, b.userId, b.reservationId);
+    await guardRedis(async () => execResults(await tx.exec()));
+
+    return {
+      saleId,
+      stock: room - holds.length,
+      holds: holds.length,
+      waitlist: waitlist.length,
+      buyers: buyers.length,
+      seq: maxSeq,
+    };
+  }
+
+  /**
+   * Boot-time sync for every sale in MongoDB:
+   * - Redis state missing (fresh Redis, or Redis lost its data) -> full rebuild from MongoDB.
+   * - Redis state present -> refresh the settings only. NEVER touch live stock,
+   *   holds or the waitlist of a running sale just because an app server restarted.
    */
   async function syncAllToRedis() {
     const sales = await repo.findAll();
     for (const sale of sales) {
       const k = saleKeys(sale._id);
-      await guardRedis(async () =>
-        execResults(
-          await redis
-            .multi()
-            .hset(k.meta, toRedisMeta(sale))
-            .set(k.stock, sale.totalStock - sale.soldCount, 'NX')
-            .exec()
-        )
-      );
+      const exists = await guardRedis(() => redis.exists(k.meta));
+      if (exists) {
+        await guardRedis(() => redis.hset(k.meta, toRedisMeta(sale)));
+      } else {
+        await rebuildRedisFromMongo(sale._id);
+      }
     }
     return sales.length;
   }
 
-  return { createSale, getSale, syncAllToRedis };
+  return { createSale, getSale, syncAllToRedis, rebuildRedisFromMongo };
 }
 
 module.exports = { createSaleService, createSaleSchema, computeStatus };

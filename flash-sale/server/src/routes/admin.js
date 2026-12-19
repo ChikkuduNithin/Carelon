@@ -4,7 +4,7 @@ const { validateBody } = require('../middleware/validate');
 const { createSaleSchema } = require('../services/saleService');
 
 /** Admin-only endpoints (X-Admin-Key). */
-function adminRouter({ saleService, adminKey }) {
+function adminRouter({ saleService, expiryWorker, reconciler, adminKey }) {
   const router = express.Router();
   router.use(requireAdmin(adminKey));
 
@@ -12,6 +12,25 @@ function adminRouter({ saleService, adminKey }) {
   router.post('/sales', validateBody(createSaleSchema), async (req, res) => {
     const sale = await saleService.createSale(req.validBody);
     res.status(201).json(sale);
+  });
+
+  // POST /api/admin/sales/:saleId/release-expired -> run the expiry sweep now.
+  // The background worker does the same every second; this is for operators and demos.
+  router.post('/sales/:saleId/release-expired', async (req, res) => {
+    await saleService.getSale(req.params.saleId); // 404 if the sale does not exist
+    res.json(await expiryWorker.sweepSale(req.params.saleId));
+  });
+
+  // POST /api/admin/sales/:saleId/rebuild-cache -> disaster recovery: rebuild
+  // the sale's Redis state (stock, holds, waitlist, buyers) from MongoDB.
+  router.post('/sales/:saleId/rebuild-cache', async (req, res) => {
+    res.json(await saleService.rebuildRedisFromMongo(req.params.saleId));
+  });
+
+  // POST /api/admin/sales/:saleId/reconcile -> run the Redis<->MongoDB repair now.
+  router.post('/sales/:saleId/reconcile', async (req, res) => {
+    await saleService.getSale(req.params.saleId); // 404 if unknown
+    res.json(await reconciler.reconcileSale(req.params.saleId));
   });
 
   return router;

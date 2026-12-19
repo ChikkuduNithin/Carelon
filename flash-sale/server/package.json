@@ -8,6 +8,8 @@
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
     "seed": "node scripts/seed.js",
+    "load-test": "node scripts/load-test.js",
+    "demo": "node scripts/demo-20.js",
     "test": "jest --runInBand"
   },
   "jest": {

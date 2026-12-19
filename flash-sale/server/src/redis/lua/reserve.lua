@@ -36,7 +36,7 @@ if now < startAt then return {'NOT_STARTED', startAt} end
 if now >= endAt then return {'ENDED', endAt} end
 
 -- 2. One phone per customer.
-if redis.call('SISMEMBER', KEYS[6], userId) == 1 then
+if redis.call('HEXISTS', KEYS[6], userId) == 1 then
   return {'ALREADY_PURCHASED'}
 end
 

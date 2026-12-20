@@ -5,7 +5,7 @@ A backend (with a small React demo) that sells **10 phones at ₹10,000 (50% off
 | | |
 |---|---|
 | **Stack** | Node.js 24 · Express 5 · Redis 7 (atomic Lua scripts) · MongoDB 8 (native driver) · React 19 + Vite |
-| **Tests** | 139 server tests (Jest + Supertest) and 14 client tests (Vitest), run by GitHub Actions on every push and pull request to `main`, including a 2,000-operation random stress test and a test that proves the test suite can catch overselling |
+| **Tests** | 167 server tests (Jest + Supertest) and 14 client tests (Vitest), run by GitHub Actions on every push and pull request to `main`, including a 2,000-operation random stress test and a test that proves the test suite can catch overselling |
 | **Load test** | 1,000 customers across 4 server processes: exactly 10 phones allocated, 0 oversells, p95 700 ms |
 | **Code** | everything lives in [`flash-sale/`](flash-sale/): [`server/`](flash-sale/server/) and [`client/`](flash-sale/client/) |
 
@@ -98,7 +98,7 @@ npm run load-test -- --users 1000 --procs 4          # multi-process proof; exit
 **Tests:**
 
 ```bash
-cd flash-sale/server && npm test     # 139 tests; uses Redis DB 1 and the flashsale_test database only
+cd flash-sale/server && npm test     # 167 tests; uses Redis DB 1 and the flashsale_test database only
 cd flash-sale/client && npm test     # 14 tests
 cd flash-sale/client && npm run build
 FUZZ_SEED=42 npx jest fuzz           # replay the random stress test with a chosen seed
@@ -496,10 +496,10 @@ Errors always look like `{ "error": { "code": "...", "message": "...", "details"
 | `POST /api/payments/failure` | gateway | Payment failed: release the phone | `200 {released, promotedUserId?}` (repeat-safe) | `401` · `404` · `409 ALREADY_PAID` (a confirmed order exists) · `409 REFUND_REQUIRED` (an earlier payment got no unit and is being refunded) |
 | `POST /api/admin/sales` | admin | Schedule a sale | `201` | `400 VALIDATION_ERROR` · `409` already exists |
 | `POST /api/admin/sales/:id/release-expired` | admin | Run the expiry sweep now | `200 {released, promoted}` | `404` |
-| `POST /api/admin/sales/:id/rebuild-cache` | admin | Rebuild Redis from MongoDB | `200 {stock, holds, waitlist, buyers, seq}` | `404` |
+| `POST /api/admin/sales/:id/rebuild-cache[?force=1]` | admin | Rebuild Redis from MongoDB. A sale whose Redis state is complete is left alone (`200 {skipped: true}`) because MongoDB can lag Redis and a rebuild would drop live holds; `?force=1` overwrites it | `200 {stock, holds, waitlist, buyers, seq}` | `404`, `409 REBUILD_IN_PROGRESS` |
 | `POST /api/admin/sales/:id/reconcile` | admin | Repair Redis/MongoDB drift now | `200` summary | `404` |
 | `GET /health` | anyone | Redis and MongoDB reachable? | `200` | `503` |
-| `/api/dev/*` | demo only | Board, reset, simulated payment for the React demo. **Not mounted when `NODE_ENV=production`** (tested). | | |
+| `/api/dev/*` | demo only | Board, reset, simulated payment for the React demo. **Opt-in (`ENABLE_DEV_ROUTES=1`) and never mounted when `NODE_ENV=production`** (tested). | | |
 
 **Example**
 
@@ -520,14 +520,14 @@ curl -X POST localhost:4000/api/sales/diwali-2026-phone/reserve -H "Authorizatio
 | **Redis down** | `503 STORE_UNAVAILABLE` immediately. No fallback allocation. The client reconnects on its own and does not queue commands meanwhile. | **Fail closed.** A second allocator that can disagree is how overselling happens. |
 | **MongoDB down when reserving** | The Redis hold is undone and the customer gets `503 DB_UNAVAILABLE`. | Never hold a phone for someone with no durable record. |
 | **Crash between the Redis step and the MongoDB step** | Payments: the gateway retries, and every step is idempotent. Holds and the line: the reconciler (at boot and every 60 s) writes what is missing. | No transactions, so correctness comes from idempotency plus repair. |
-| **Redis loses all its data** | At startup, by the reconciler, or via `rebuild-cache`: stock, holds, the line (original order) and buyers are rebuilt from MongoDB. Large collections (a line of up to 1,000,000) are written to staging keys in batches of 5,000, then swapped in by one small `MULTI` (`RENAME`), so nobody sees a half-rebuilt sale and no single write is huge. | AOF limits loss to about 1 s. A hold made in that last second returns to stock; the MongoDB sold-count guard still blocks any oversell. |
+| **Redis loses all its data** | At startup, by the reconciler, or via `rebuild-cache`: stock, holds, the line (original order) and buyers are rebuilt from MongoDB. Large collections (a line of up to 1,000,000) are written to staging keys in batches of 5,000, then swapped in by one small `MULTI` (`RENAME`) inside one Lua script, so nobody sees a half-rebuilt sale and no single write is huge. The swap is **conditional**: it only runs while the sale's state is incomplete, so a slow second server can never overwrite a sale that has already come back to life. A per-sale lock (with an expiry) keeps two servers from rebuilding at once. | AOF limits loss to about 1 s. A hold made in that last second returns to stock; the MongoDB sold-count guard still blocks any oversell. |
 | **Redis loses only some keys** (say, the stock key) | Scripts check every key first and refuse: `503 SALE_STATE_UNAVAILABLE`. The reconciler rebuilds the sale. | A missing stock key read as 0 would silently waitlist everyone. Refusing is safe; guessing is not. |
 | **Redis restarts behind MongoDB** | The arrival counter is raised to at least MongoDB's highest `lastSeq`. | Otherwise new writes would look older than old ones and be ignored. |
 | **Redis memory full** | `noeviction`: writes are refused and the API answers 503. | Eviction would delete stock or carts without anyone noticing. |
 | **MongoDB down while carts expire** | The sweeper keeps the last known list of sales and keeps releasing. | Expiry only needs Redis; a database outage must not freeze phones in abandoned carts. |
 | **Payment arrives after the hold expired** | `410 RESERVATION_EXPIRED`, an order marked `REFUND_REQUIRED`, and the phone is already with the next customer. | The 10-minute promise to the next person is kept. |
 | **Two different payments for one reservation** | The first wins; the second gets `409 DUPLICATE_PAYMENT` with `refund: true`. One order, `soldCount` +1. | The unique index on `reservationId` decides; the loser is never told "success". |
-| **Duplicate clicks, retries, replayed callbacks** | Reserve returns the same hold. Payments replay the stored response (Idempotency-Key) and unique indexes stop duplicates. Releases must present the matching `reservationId`. | Every operation is safe to repeat. |
+| **Duplicate clicks, retries, replayed callbacks** | Reserve returns the same hold. Payments replay the stored response (Idempotency-Key; transient answers such as `404` are never stored) and unique indexes stop duplicates. A duplicate click also re-records a hold MongoDB missed. Releases must present the matching `reservationId`. | Every operation is safe to repeat. |
 | **Server crash or restart** | Servers hold no state. Carts live in Redis and the sweeper resumes. Several servers sweeping at once is safe, because expiry is re-checked inside Lua. | — |
 | **Corrupted hold with no reservation id** | The sweeper skips it and stops the batch if nothing was freed, instead of looping forever. | Defensive: one bad entry must not stall expiry for everyone. |
 
@@ -543,7 +543,7 @@ curl -X POST localhost:4000/api/sales/diwali-2026-phone/reserve -H "Authorizatio
 | One customer floods the API | Per-customer rate limit in Redis (5 reserve calls and 10 status calls per second by default), shared by all servers: `429`. |
 | Paying the wrong amount | The amount must equal the sale price exactly (`400 AMOUNT_MISMATCH`). |
 | Admin key guessed by timing | Compared with `crypto.timingSafeEqual` on SHA-256 digests. |
-| Demo shortcuts reach production | `/api/dev/*` is not mounted when `NODE_ENV=production`, and a test checks it. The gateway secret never reaches the browser: the demo's "Pay" button goes through a server route that signs on the server. |
+| Demo shortcuts reach production | `/api/dev/*` is off unless `ENABLE_DEV_ROUTES=1`, is never mounted when `NODE_ENV=production`, and a test checks it. A production server also refuses to boot with the default `ADMIN_KEY` / `PAYMENT_WEBHOOK_SECRET`, or with secrets under 16 characters. The gateway secret never reaches the browser: the demo's "Pay" button goes through a server route that signs on the server. |
 | Malformed input | Every body is validated with Zod; IDs are checked against strict patterns. |
 
 **Not production-grade on purpose:** customer authentication is a stub (`Bearer <userId>`). In production this would be JWT or session verification, and the rate limit would also apply per IP and per device.
@@ -563,6 +563,9 @@ All tests run against a **real** Redis (DB 1) and a **real** MongoDB (`flashsale
 | `expiry.test.js` | 11 | Carts expire, #1 is promoted and #2 moves to position 1, no promotion after the sale ends, two sweepers at once |
 | `payment.test.js` | 23 | Pay, retry, same Idempotency-Key, different paymentRef (`DUPLICATE_PAYMENT`), two racing payments, pay after expiry (`410` + refund, `soldCount` unchanged), failed payment → promotion, second failure is a no-op, signature forged or too old, sold-count guard closes the reservation as `REFUND_REQUIRED`, a failure callback after a refund says `REFUND_REQUIRED` (not `ALREADY_PAID`) |
 | `failure.test.js` | 12 | Redis down → `503` and nothing written; MongoDB write fails → `503` and the hold is undone; partial Redis data loss; counter behind MongoDB; sweeper during a MongoDB outage; 150 corrupted holds |
+| `correctness.test.js` | 11 | Transient `404` never replayed, hold re-recorded on a duplicate click, CONFIRMED can never regress (and a lost confirmation is replayed), a free unit goes to the head of the line, waitlist rollback that races a promotion |
+| `recovery.test.js` | 6 | Stale rebuild cannot overwrite a live sale, two servers rebuilding at once, rebuild lock owner and expiry, `?force=1` |
+| `operations.test.js` | 11 | Production config refuses defaults, dev routes opt-in, reconciler passes never overlap, Redis outage vs bug logging |
 | `hardening.test.js` | 11 | Rate limit, reconciler repairs, Redis wiped then `rebuild-cache` restores the exact same state |
 | `reconciler.test.js` | 6 | Orphan holds (no reservation id) are skipped without a crash or duplicate-key error; grace checks use Redis `TIME` with the app clock an hour ahead or behind |
 | `rebuild.test.js` | 3 | A 150,000-person line rebuilds (the old `Math.max(...array)` overflowed the stack); holds are kept or dropped by Redis `TIME`, not the app clock |
@@ -640,7 +643,7 @@ flash-sale/
 │   │   ├── middleware/           auth · rateLimit · validate · idempotency · gatewaySignature · errorHandler
 │   │   └── payments/signature.js HMAC sign/verify with timestamp
 │   ├── scripts/                  seed · demo-20 · mock-gateway · load-test
-│   └── tests/                    15 suites, 139 tests (+ helpers/)
+│   └── tests/                    18 suites, 167 tests (+ helpers/)
 └── client/
     └── src/                      App.jsx · api.js · hooks.js · format.js · rushTimer.js
         └── components/           LampRow · CartPanel · RushPanel
@@ -658,9 +661,10 @@ All settings come from environment variables (a `.env` file works too); the defa
 | `MONGO_URI` | `mongodb://127.0.0.1:27017` | MongoDB connection |
 | `MONGO_DB` | `flashsale` | database name (tests use `flashsale_test`) |
 | `REDIS_URL` | `redis://127.0.0.1:6379/0` | Redis connection (tests use DB 1) |
-| `NODE_ENV` | — | `production` turns off the `/api/dev` demo routes |
-| `ADMIN_KEY` | `dev-admin-key` | admin endpoint key — **change in production** |
-| `PAYMENT_WEBHOOK_SECRET` | `dev-payment-secret` | shared HMAC secret with the gateway — **change in production** |
+| `NODE_ENV` | — | `production` forces the `/api/dev` demo routes off and makes the server refuse to start with default or short secrets |
+| `ENABLE_DEV_ROUTES` | off | `1` mounts the unauthenticated `/api/dev` demo routes (needed by the React client; local use only) |
+| `ADMIN_KEY` | `dev-admin-key` | admin endpoint key — **required in production (16+ chars)** |
+| `PAYMENT_WEBHOOK_SECRET` | `dev-payment-secret` | shared HMAC secret with the gateway — **required in production (16+ chars)** |
 | `SWEEP_INTERVAL_MS` | `1000` | how often expired carts are released |
 | `RECONCILE_INTERVAL_MS` | `60000` | how often Redis and MongoDB are compared and repaired |
 | `RESERVE_RATE_LIMIT` | `5` | add-to-cart calls per customer per second |

@@ -5,7 +5,7 @@
  */
 export const SALE_ID = 'diwali-2026-phone';
 
-async function call(method, path, { user, body } = {}) {
+async function call(method, path, { user, body, signal } = {}) {
   try {
     const res = await fetch(path, {
       method,
@@ -14,6 +14,7 @@ async function call(method, path, { user, body } = {}) {
         ...(user && { Authorization: `Bearer ${user}` }),
       },
       body: body && JSON.stringify(body),
+      signal,
     });
     const json = await res.json().catch(() => ({}));
     return { ok: res.ok, status: res.status, body: json };
@@ -24,10 +25,11 @@ async function call(method, path, { user, body } = {}) {
 
 export const api = {
   getSale: () => call('GET', `/api/sales/${SALE_ID}`),
-  getBoard: () => call('GET', `/api/dev/sales/${SALE_ID}/board`),
-  reserve: (user) => call('POST', `/api/sales/${SALE_ID}/reserve`, { user }),
-  myStatus: (user) => call('GET', `/api/sales/${SALE_ID}/reservations/me`, { user }),
+  getBoard: (signal) => call('GET', `/api/dev/sales/${SALE_ID}/board`, { signal }),
+  reserve: (user, signal) => call('POST', `/api/sales/${SALE_ID}/reserve`, { user, signal }),
+  myStatus: (user, signal) => call('GET', `/api/sales/${SALE_ID}/reservations/me`, { user, signal }),
   cancel: (user, reservationId) => call('DELETE', `/api/reservations/${reservationId}`, { user }),
-  pay: (user, reservationId, outcome) => call('POST', '/api/dev/pay', { user, body: { reservationId, outcome } }),
+  pay: (user, reservationId, outcome, signal) => call('POST', '/api/dev/pay', { user, body: { reservationId, outcome }, signal }),
+  payAll: (signal) => call('POST', `/api/dev/sales/${SALE_ID}/pay-all`, { signal }),
   resetSale: (opts) => call('POST', `/api/dev/sales/${SALE_ID}/reset`, { body: opts }),
 };

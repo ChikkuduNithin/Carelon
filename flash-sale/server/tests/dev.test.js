@@ -55,3 +55,21 @@ test('dev routes do not exist in production', async () => {
   expect((await request(prodApp).post(`/api/dev/sales/${SALE}/reset`).send({})).status).toBe(404);
   expect((await request(prodApp).post('/api/dev/pay').send({})).status).toBe(404);
 });
+
+test('pay-all pays every open cart in one request; a second call finds nothing to pay', async () => {
+  await reset({ startInSec: 0, totalStock: 5 }).expect(201);
+  await Promise.all(['u1', 'u2', 'u3', 'u4', 'u5', 'u6', 'u7'].map((u) => reserve(u)));
+  const res = await request(ctx.app).post(`/api/dev/sales/${SALE}/pay-all`).expect(200);
+  expect(res.body).toEqual({ carts: 5, paid: 5, notPaid: 0 });
+  expect(await ctx.db.collection('orders').countDocuments()).toBe(5);
+  const board = (await request(ctx.app).get(`/api/dev/sales/${SALE}/board`)).body;
+  expect(board.buyers).toHaveLength(5);
+  expect(board.held).toHaveLength(0);
+  expect(board.waitlist).toHaveLength(2);
+  const again = await request(ctx.app).post(`/api/dev/sales/${SALE}/pay-all`).expect(200);
+  expect(again.body).toEqual({ carts: 0, paid: 0, notPaid: 0 });
+});
+
+test('pay-all on an unknown sale is 404', async () => {
+  await request(ctx.app).post('/api/dev/sales/nope/pay-all').expect(404);
+});

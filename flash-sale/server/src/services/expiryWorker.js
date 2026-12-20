@@ -3,6 +3,10 @@ const { guardRedis } = require('../redis/guard');
 const { redisTimeToMs } = require('../redis/time');
 
 const BATCH = 100;
+// Releases run side by side, this many at a time. Each one is a Redis script plus
+// two MongoDB writes; on a hosted database that is several network round trips, so
+// doing them one after another turned a burst of 44 expiries into half a minute.
+const CONCURRENCY = 20;
 // Holds can outlive the sale end by up to one hold TTL (max 1 h), so keep
 // sweeping sales that ended within the last 2 hours.
 const SWEEP_AFTER_END_MS = 2 * 60 * 60 * 1000;
@@ -36,14 +40,23 @@ function createExpiryWorker({ db, redis, reservationService, intervalMs = 1000, 
 
       const reservationIds = await guardRedis(() => redis.hmget(k.holdIds, ...expiredUsers));
       let releasedThisBatch = 0;
-      for (let i = 0; i < expiredUsers.length; i += 1) {
-        if (!reservationIds[i]) continue; // corrupted entry with no reservation id: skip, never loop on it
-        const r = await reservationService.releaseHold(saleId, expiredUsers[i], reservationIds[i], {
-          expiredOnly: true,
-          finalStatus: 'EXPIRED',
-        });
-        if (r.outcome !== 'NOOP') releasedThisBatch += 1;
-        if (r.outcome === 'PROMOTED') promoted += 1;
+      for (let from = 0; from < expiredUsers.length; from += CONCURRENCY) {
+        const chunk = [];
+        for (let i = from; i < Math.min(from + CONCURRENCY, expiredUsers.length); i += 1) {
+          if (!reservationIds[i]) continue; // corrupted entry with no reservation id: skip, never loop on it
+          chunk.push(
+            reservationService.releaseHold(saleId, expiredUsers[i], reservationIds[i], {
+              expiredOnly: true,
+              finalStatus: 'EXPIRED',
+            })
+          );
+        }
+        // Safe to overlap: each release is atomic in Lua (a hold can only be released once and
+        // each promotion pops a different head of the line), and the MongoDB writes are seq-ordered.
+        for (const r of await Promise.all(chunk)) {
+          if (r.outcome !== 'NOOP') releasedThisBatch += 1;
+          if (r.outcome === 'PROMOTED') promoted += 1;
+        }
       }
       released += releasedThisBatch;
       // Stop when the batch was the last one, OR when it freed nothing: the same

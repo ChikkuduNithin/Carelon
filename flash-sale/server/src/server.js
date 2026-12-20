@@ -9,6 +9,9 @@ async function main() {
   const { client: mongoClient, db } = await connectMongo(config.mongoUri, config.mongoDb);
 
   await ensureIndexes(db);
+  if (config.enableDevRoutes) {
+    console.warn('[config] ENABLE_DEV_ROUTES=1: unauthenticated /api/dev routes are mounted (demo only)');
+  }
   const app = createApp({ redis, db });
 
   // Every sale in MongoDB gets its Redis state: settings refreshed if present,

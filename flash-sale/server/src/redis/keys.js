@@ -16,6 +16,7 @@ function saleKeys(saleId) {
     waitlist: `${prefix}:waitlist`, // ZSET   userId -> arrival sequence        [F2]
     buyers: `${prefix}:buyers`, //     HASH   userId -> paid reservationId      [F5]
     seq: `${prefix}:seq`, //           STRING arrival counter                   [F2]
+    rebuildLock: `${prefix}:rebuild-lock`, // STRING token of the server rebuilding this sale (expires)
   };
 }
 

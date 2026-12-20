@@ -50,7 +50,7 @@ describe('reserve.lua', () => {
     await ctx.redis.set(k.seq, 2);
 
     const [outcome, position, seq, promotedUser, promotedRid, expiresAt] = await lua.reserve('late', 'r-late');
-    expect([outcome, position, seq, promotedUser, promotedRid]).toEqual(['WAITLISTED', 3, 3, 'w1', 'r-late']);
+    expect([outcome, position, seq, promotedUser, promotedRid]).toEqual(['WAITLISTED', 2, 3, 'w1', 'r-late']);
     expect(expiresAt).toBeGreaterThan(Date.now());
     expect(await ctx.redis.hget(k.holdIds, 'w1')).toBe('r-late');
     expect(await ctx.redis.zrange(k.waitlist, 0, -1)).toEqual(['w2', 'late']);

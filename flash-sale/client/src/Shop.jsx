@@ -113,6 +113,17 @@ export default function Shop() {
     refresh();
   };
 
+  // The demo sale was already used up (sold out or ended): the useful first move is a fresh one.
+  const startFresh = async () => {
+    setBusy(true);
+    setMessage(null);
+    const r = await api.resetSale({ startInSec: 10, holdTtlSec: 600, totalStock: 10 });
+    if (!r.ok) setMessage(r.body.error?.message || `Request failed (${r.status})`);
+    else newShopper();
+    refresh();
+    setBusy(false);
+  };
+
   const newShopper = () => {
     setShopper(freshShopper());
     setCart({ status: 'LOADING' });
@@ -176,10 +187,19 @@ export default function Shop() {
                         </>
                       ) : (
                         <>
-                          <button className="btn btn--primary btn--wide" disabled={busy || ended} onClick={add}>
-                            {ended ? 'The sale has ended' : soldOut ? 'Join the line' : 'Add to cart'}
-                          </button>
-                          {soldOut && !ended && <p className="buybox__quiet">Every phone is in a cart. If someone doesn&rsquo;t pay in time, you move up and get a hold of your own.</p>}
+                          {ended || soldOut ? (
+                            <>
+                              <button className="btn btn--primary btn--wide" disabled={busy} onClick={startFresh}>Restart the sale</button>
+                              <p className="buybox__quiet">
+                                {ended ? 'This demo sale has ended.' : 'Every phone is already in a cart.'} Restart it for 10 fresh phones that open in 10 seconds.
+                              </p>
+                              {soldOut && !ended && (
+                                <button className="btn btn--plain" disabled={busy} onClick={add}>Or join the line</button>
+                              )}
+                            </>
+                          ) : (
+                            <button className="btn btn--primary btn--wide" disabled={busy} onClick={add}>Add to cart</button>
+                          )}
                         </>
                       )}
                     </>

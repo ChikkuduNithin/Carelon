@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api } from '../api.js';
 import { customerName } from '../format.js';
 import { waitForOpen } from '../rushTimer.js';
+import PayAllButton from './PayAllButton.jsx';
 
 const QUEUE_SHOWN = 20;
 const CUSTOMERS = Array.from({ length: 20 }, (_, i) => `u${i + 1}`);
@@ -73,6 +74,8 @@ export default function RushPanel({ sale, serverOffset, board, selected, onSelec
       <button className="btn btn--primary" onClick={rush} disabled={phase !== 'idle' || sale.status === 'ENDED'}>
         {phase === 'armed' ? 'Waiting for the sale to open…' : phase === 'sending' ? 'Sending 20 clicks…' : sale.status === 'UPCOMING' ? 'Send 20 clicks when the sale opens' : 'Send 20 clicks now'}
       </button>
+
+      <PayAllButton carts={board.held.length} />
 
       {results && (
         <>

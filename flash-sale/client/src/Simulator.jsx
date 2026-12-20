@@ -5,6 +5,7 @@ import { customerName, rupees } from './format.js';
 import { waitForOpen } from './rushTimer.js';
 import { LIMITS, clampInt, customerIds, customerState, decideOutcome, everyonePays, newlyHeld, splitWinners, tallyClicks } from './simulation.js';
 import TopBar from './components/TopBar.jsx';
+import PayAllButton from './components/PayAllButton.jsx';
 
 const PHONE_PRESETS = [10, 50, 100, 500];
 const CUSTOMER_PRESETS = [20, 100, 500, 1000];
@@ -260,6 +261,7 @@ export default function Simulator() {
             </p>
           )}
           {phaseText && <p className="phase" role="status">{phaseText}</p>}
+          <PayAllButton carts={board.held.length} />
 
           {run && (
             <>

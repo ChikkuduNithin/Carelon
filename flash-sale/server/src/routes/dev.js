@@ -86,6 +86,32 @@ function devRouter({ db, redis, saleService, paymentService }) {
     return res.status(httpStatus).json(body);
   });
 
+  // Pays every cart that is open right now, side by side, through the same payment
+  // service a gateway callback would use. One request instead of one per customer.
+  router.post('/sales/:saleId/pay-all', async (req, res) => {
+    const saleId = req.params.saleId;
+    const k = saleKeys(saleId);
+    const holders = await guardRedis(() => redis.zrange(k.holds, 0, -1));
+    const ids = holders.length ? await guardRedis(() => redis.hmget(k.holdIds, ...holders)) : [];
+    const sale = await db.collection('sales').findOne({ _id: saleId });
+    if (!sale) throw new AppError(404, 'SALE_NOT_FOUND', 'Sale not found');
+    const carts = ids.filter(Boolean);
+    let paid = 0;
+    const CONCURRENCY = 10;
+    for (let i = 0; i < carts.length; i += CONCURRENCY) {
+      const results = await Promise.all(
+        carts.slice(i, i + CONCURRENCY).map((reservationId) =>
+          paymentService
+            .confirm({ reservationId, paymentRef: `dev_${reservationId}_success`, amount: sale.salePrice })
+            .then((r) => r.httpStatus === 200)
+            .catch(() => false)
+        )
+      );
+      paid += results.filter(Boolean).length;
+    }
+    res.json({ carts: carts.length, paid, notPaid: carts.length - paid });
+  });
+
   return router;
 }
 

@@ -30,5 +30,6 @@ export const api = {
   myStatus: (user, signal) => call('GET', `/api/sales/${SALE_ID}/reservations/me`, { user, signal }),
   cancel: (user, reservationId) => call('DELETE', `/api/reservations/${reservationId}`, { user }),
   pay: (user, reservationId, outcome, signal) => call('POST', '/api/dev/pay', { user, body: { reservationId, outcome }, signal }),
+  payAll: (signal) => call('POST', `/api/dev/sales/${SALE_ID}/pay-all`, { signal }),
   resetSale: (opts) => call('POST', `/api/dev/sales/${SALE_ID}/reset`, { body: opts }),
 };

@@ -38,8 +38,25 @@ describe('reserve.lua', () => {
   test('ALREADY_RESERVED: a second click returns the same hold and takes nothing', async () => {
     await seed();
     const [, , exp] = await lua.reserve('u1', 'r1');
-    expect(await lua.reserve('u1', 'r-other')).toEqual(['ALREADY_RESERVED', 'r1', exp]);
+    // 4th element: the sale's latest decision number, so Node can re-record a hold MongoDB missed.
+    expect(await lua.reserve('u1', 'r-other')).toEqual(['ALREADY_RESERVED', 'r1', exp, 1]);
     expect(await inv()).toMatchObject({ stock: 9, holds: 1 });
+  });
+
+  test('FAIRNESS: a free unit with people waiting goes to the HEAD of the line, the newcomer queues behind', async () => {
+    await seed({ stock: 1 });
+    // A repaired / anomalous shape: a unit is free while w1 and w2 are waiting.
+    await ctx.redis.zadd(k.waitlist, 1, 'w1', 2, 'w2');
+    await ctx.redis.set(k.seq, 2);
+
+    const [outcome, position, seq, promotedUser, promotedRid, expiresAt] = await lua.reserve('late', 'r-late');
+    expect([outcome, position, seq, promotedUser, promotedRid]).toEqual(['WAITLISTED', 3, 3, 'w1', 'r-late']);
+    expect(expiresAt).toBeGreaterThan(Date.now());
+    expect(await ctx.redis.hget(k.holdIds, 'w1')).toBe('r-late');
+    expect(await ctx.redis.zrange(k.waitlist, 0, -1)).toEqual(['w2', 'late']);
+    expect(await ctx.redis.get(k.stock)).toBe('0');
+    expect(await ctx.redis.hget(k.holdIds, 'late')).toBeNull(); // the newcomer did NOT get the unit
+    await inv();
   });
 
   test('HOLD_EXPIRED: an expired (not yet swept) hold is NOT handed back as valid', async () => {

@@ -5,6 +5,13 @@ const { guardRedis } = require('../redis/guard');
 const PROCESSING_TTL_SEC = 60; //   a crashed request frees its key after 60 s
 const RESULT_TTL_SEC = 24 * 3600; // replays are answered for 24 h
 
+// Answers that can change by themselves a moment later. A payment callback can
+// arrive before MongoDB has the reservation record (404) or while the gateway is
+// throttled (408/425/429). Caching those would replay a stale "no" for 24 h
+// while the customer is already charged, so they are never stored.
+const TRANSIENT = new Set([404, 408, 425, 429]);
+const isCacheable = (status) => status < 500 && !TRANSIENT.has(status);
+
 /**
  * Idempotency-Key support (the Stripe pattern).
  *
@@ -17,6 +24,7 @@ const RESULT_TTL_SEC = 24 * 3600; // replays are answered for 24 h
  *   key "done"          -> replay the stored response (header Idempotent-Replay: true)
  *   same key, new body  -> 422 IDEMPOTENCY_KEY_REUSED (a client bug)
  *   handler fails (5xx) -> key deleted, so a retry can run again
+ *   transient answer    -> key deleted too (see TRANSIENT): a retry must re-run, not replay
  */
 function idempotency({ redis, scope }) {
   return async (req, res, next) => {
@@ -46,15 +54,17 @@ function idempotency({ redis, scope }) {
       return next(err);
     }
 
-    // Capture the response the handler sends, then store it for replays.
+    // Capture the response the handler sends, store it for replays, THEN send it:
+    // a client that retries the instant it gets the answer must find the stored
+    // result, not a stale "processing" marker.
     const originalJson = res.json.bind(res);
     res.json = (body) => {
-      const save =
-        res.statusCode < 500
-          ? redis.set(redisKey, JSON.stringify({ state: 'done', bodyHash, status: res.statusCode, body }), 'EX', RESULT_TTL_SEC)
-          : redis.del(redisKey);
-      save.catch(() => {}); // best effort: worst case a retry runs again, and the handler itself is idempotent
-      return originalJson(body);
+      const save = isCacheable(res.statusCode)
+        ? redis.set(redisKey, JSON.stringify({ state: 'done', bodyHash, status: res.statusCode, body }), 'EX', RESULT_TTL_SEC)
+        : redis.del(redisKey);
+      // Best effort: if the store fails, a retry just runs again (the handler is idempotent).
+      Promise.resolve(save).catch(() => {}).then(() => originalJson(body));
+      return res;
     };
     return next();
   };

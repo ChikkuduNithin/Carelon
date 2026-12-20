@@ -10,9 +10,14 @@
 
   Returns one of:
     {'RESERVED', reservationId, expiresAtMs, seq}
-    {'ALREADY_RESERVED', reservationId, expiresAtMs}     same user clicked again: same hold back
+    {'ALREADY_RESERVED', reservationId, expiresAtMs, seq} same user clicked again: same hold back.
+                                                          seq = the sale's latest decision number, so Node can
+                                                          re-record a hold MongoDB missed (self-healing)
     {'HOLD_EXPIRED'}                                      their hold ran out; the sweeper frees it within ~1 s
-    {'WAITLISTED', position, seq}
+    {'WAITLISTED', position, seq [, promotedUserId, promotedReservationId, expiresAtMs]}
+                                                          the optional tail appears only when a unit was free while
+                                                          people were already waiting: it goes to the HEAD of the
+                                                          line, and this customer queues behind (FIFO fairness)
     {'ALREADY_WAITLISTED', position}
     {'NOT_STARTED', startAtMs} | {'ENDED', endAtMs}
     {'ALREADY_PURCHASED'} | {'SOLD_OUT'}
@@ -56,7 +61,7 @@ if heldUntil then
   if tonumber(heldUntil) <= now then
     return {'HOLD_EXPIRED'}
   end
-  return {'ALREADY_RESERVED', redis.call('HGET', KEYS[4], userId), tonumber(heldUntil)}
+  return {'ALREADY_RESERVED', redis.call('HGET', KEYS[4], userId), tonumber(heldUntil), tonumber(redis.call('GET', KEYS[7]) or '0')}
 end
 local rank = redis.call('ZRANK', KEYS[5], userId)
 if rank then
@@ -66,9 +71,23 @@ end
 -- 4. New request: stamp it with its arrival number (audit trail of the order).
 local seq = redis.call('INCR', KEYS[7])
 
--- 5. A unit is free: take it.
+-- 5. A unit is free.
 local stock = tonumber(stockRaw)
 if stock > 0 then
+  -- Fairness guard. Normally a free unit and a waiting customer never exist
+  -- together (release.lua hands a freed unit straight to the head of the line).
+  -- If state was ever repaired into that shape, a newcomer must NOT jump the
+  -- queue: the unit goes to the head, and the newcomer joins the back.
+  local head = redis.call('ZPOPMIN', KEYS[5])
+  if head[1] then
+    local expiresAt = now + holdTtl
+    redis.call('DECR', KEYS[2])
+    redis.call('ZADD', KEYS[3], expiresAt, head[1])
+    redis.call('HSET', KEYS[4], head[1], newReservationId)
+    -- Popping the head freed a slot, so the newcomer always fits.
+    redis.call('ZADD', KEYS[5], seq, userId)
+    return {'WAITLISTED', redis.call('ZRANK', KEYS[5], userId) + 1, seq, head[1], newReservationId, expiresAt}
+  end
   redis.call('DECR', KEYS[2])
   local expiresAt = now + holdTtl
   redis.call('ZADD', KEYS[3], expiresAt, userId)

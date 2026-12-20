@@ -163,7 +163,7 @@ a:focus-visible { outline: 2px solid var(--hot); outline-offset: 4px; }
 .rush__lede { color: var(--muted); margin-bottom: 20px; max-width: 56ch; }
 .rush__tally { margin: 20px 0 12px; font-weight: 500; }
 .rush__grid { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
-.tile { padding: 6px 12px; display: grid; font-size: var(--s-1); line-height: 1.35; border-left: 2px solid var(--line-soft); background: var(--surface); }
+.tile { width: 100%; font: inherit; color: inherit; text-align: left; cursor: pointer; border-top: 0; border-right: 0; border-bottom: 0; padding: 6px 12px; display: grid; font-size: var(--s-1); line-height: 1.35; border-left: 2px solid var(--line-soft); background: var(--surface); }
 .tile__who { font-weight: 600; font-size: var(--s0); }
 .tile--won { border-color: var(--hot); }
 .tile--line { border-color: var(--accent); }
@@ -416,3 +416,14 @@ a.btn { text-decoration: none; display: inline-block; }
   .scrim { place-items: end center; padding: 0; }
   .checkout { border-radius: 18px 18px 0 0; max-height: 92vh; }
 }
+
+/* Rush results: each customer is a button that opens their cart */
+.rush__hint { color: var(--muted); font-size: var(--s-1); margin: -4px 0 10px; }
+.rush__grid > li { display: block; }
+.tile:hover { background: var(--surface-2); }
+.tile[aria-pressed='true'] { background: var(--surface-2); box-shadow: 0 0 0 2px var(--ink); }
+.tile:focus-visible { outline: 2px solid var(--hot); outline-offset: 2px; }
+.queue__who { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line); }
+.queue__who:hover, .queue__who[aria-pressed='true'] { color: var(--ink); text-decoration-color: var(--accent-deep); }
+.queue__who:focus-visible { outline: 2px solid var(--hot); outline-offset: 2px; }
+.cart h2:focus { outline: none; }

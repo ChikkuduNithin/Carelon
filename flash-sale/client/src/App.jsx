@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { useSale } from './hooks.js';
 import { formatDuration, rupees } from './format.js';
 import LampRow from './components/LampRow.jsx';
@@ -8,6 +9,16 @@ import RestartPanel from './components/RestartPanel.jsx';
 
 export default function App() {
   const { sale, board, error, setError, serverOffset, serverNow } = useSale({ withBoard: true });
+  const [user, setUser] = useState('u1'); // whose cart the left panel shows
+
+  // Clicking a customer in the rush results opens their cart, and brings it into view on small screens.
+  const openCustomer = (u) => {
+    setUser(u);
+    const heading = document.getElementById('cart-title');
+    const calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    heading?.scrollIntoView({ block: 'nearest', behavior: calm ? 'auto' : 'smooth' });
+    heading?.focus({ preventScroll: true });
+  };
 
   const opensIn = sale ? new Date(sale.startAt) - serverNow : 0;
   const status = !sale
@@ -47,8 +58,8 @@ export default function App() {
         <>
           <LampRow total={sale.totalStock} board={board} serverNow={serverNow} holdMs={sale.holdTtlSec * 1000} />
           <main className="columns">
-            <CartPanel sale={sale} serverNow={serverNow} />
-            <RushPanel sale={sale} serverOffset={serverOffset} board={board} />
+            <CartPanel sale={sale} serverNow={serverNow} user={user} onUserChange={setUser} />
+            <RushPanel sale={sale} serverOffset={serverOffset} board={board} selected={user} onSelect={openCustomer} />
           </main>
         </>
       )}

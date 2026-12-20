@@ -30,7 +30,7 @@ function rushText(r) {
  * If the sale has not opened yet, the clicks are sent the moment it opens
  * (timed by the SERVER's clock). Each tile then follows that customer live.
  */
-export default function RushPanel({ sale, serverOffset, board }) {
+export default function RushPanel({ sale, serverOffset, board, selected, onSelect }) {
   const { waitlist } = board;
   const [results, setResults] = useState(null);
   const [phase, setPhase] = useState('idle'); // idle | armed | sending
@@ -80,14 +80,23 @@ export default function RushPanel({ sale, serverOffset, board }) {
             When the clicks landed: {won} got a phone, {lined} joined the line
             {results.length - won - lined > 0 && `, ${results.length - won - lined} were turned away`}.
           </p>
+          <p className="rush__hint">Select a customer to open their cart: add to cart, pay or fail the payment.</p>
           <ul className="rush__grid">
             {results.map((r) => {
               const now = liveStatus(r.user, board);
               return (
-                <li key={r.user} className={`tile tile--${now.tone}`}>
-                  <span className="tile__who">{customerName(r.user)}</span>
-                  <span className="tile__what">{now.text}</span>
-                  <span className="tile__was">At the rush: {rushText(r)}</span>
+                <li key={r.user}>
+                  <button
+                    type="button"
+                    className={`tile tile--${now.tone}`}
+                    aria-pressed={selected === r.user}
+                    aria-label={`Open ${customerName(r.user)}'s cart. ${now.text}.`}
+                    onClick={() => onSelect(r.user)}
+                  >
+                    <span className="tile__who">{customerName(r.user)}</span>
+                    <span className="tile__what">{now.text}</span>
+                    <span className="tile__was">At the rush: {rushText(r)}</span>
+                  </button>
                 </li>
               );
             })}
@@ -101,7 +110,9 @@ export default function RushPanel({ sale, serverOffset, board }) {
       ) : (
         <ol className="queue">
           {waitlist.slice(0, QUEUE_SHOWN).map((u) => (
-            <li key={u}>{customerName(u)}</li>
+            <li key={u}>
+              <button type="button" className="queue__who" aria-pressed={selected === u} onClick={() => onSelect(u)}>{customerName(u)}</button>
+            </li>
           ))}
         </ol>
       )}

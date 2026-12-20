@@ -152,6 +152,7 @@ describe('reconciler repairs Redis <-> MongoDB drift (e.g. a crash mid-request)'
       staleHoldsClosed: 0,
       unrecordedPurchases: 0,
       orphanHoldsSkipped: 0,
+      confirmationsReplayed: 0,
     });
   });
 

@@ -47,7 +47,7 @@ function createReconciler({ db, redis, ensureRedisState, intervalMs = 60_000, gr
     //  - MongoDB `updatedAt` (written by Node via applyIfNewer) vs Node's clock.
     const redisNowMs = redisTimeToMs(time);
     const nodeNowMs = Date.now();
-    const fixed = { rebuilt, holdsRecorded: 0, waitlistRecorded: 0, staleHoldsClosed: 0, unrecordedPurchases: 0, orphanHoldsSkipped: 0 };
+    const fixed = { rebuilt, holdsRecorded: 0, waitlistRecorded: 0, staleHoldsClosed: 0, unrecordedPurchases: 0, orphanHoldsSkipped: 0, confirmationsReplayed: 0 };
 
     const docs = await db.collection('reservations').find({ saleId }).toArray();
     const docByUser = new Map(docs.map((d) => [d.userId, d]));
@@ -68,6 +68,18 @@ function createReconciler({ db, redis, ensureRedisState, intervalMs = 60_000, gr
         continue;
       }
       if (doc && doc.status === 'RESERVED' && doc.reservationId === holdIds[userId]) continue;
+      if (doc && doc.status === 'CONFIRMED') {
+        // MongoDB says PAID but Redis still holds the unit as an unpaid hold: Redis
+        // lost the confirmation (e.g. an AOF restart dropped its last second). Never
+        // write the hold over the purchase; finish the confirmation in Redis instead,
+        // or the sweeper would resell this customer's phone when the hold expires.
+        if (doc.reservationId === holdIds[userId]) {
+          const [outcome] = await guardRedis(() => redis.confirmUnit(k.holds, k.holdIds, k.buyers, k.seq, userId, doc.reservationId));
+          logger.error(`[reconcile][ALERT] ${saleId}/${userId}: paid in MongoDB but still held in Redis; confirm replayed -> ${outcome}`);
+          if (outcome === 'CONFIRMED') fixed.confirmationsReplayed += 1;
+        }
+        continue;
+      }
       if (await repo.markReserved(saleId, userId, currentSeq, { reservationId: holdIds[userId], expiresAt: new Date(expiresAtMs) })) {
         fixed.holdsRecorded += 1;
       }

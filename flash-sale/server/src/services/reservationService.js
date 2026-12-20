@@ -11,6 +11,10 @@ const FINAL_STATUSES = new Set(['CONFIRMED', 'EXPIRED', 'PAYMENT_FAILED', 'CANCE
 const dbUnavailable = () =>
   new AppError(503, 'DB_UNAVAILABLE', 'Could not record your reservation. Nothing was held for you; please retry.');
 
+// The customer KEEPS their hold; only its MongoDB record could not be refreshed.
+const recordPending = () =>
+  new AppError(503, 'DB_UNAVAILABLE', 'Your hold is kept, but its record could not be saved yet. Please retry.');
+
 function createReservationService({ db, redis, logger = console }) {
   const repo = createReservationRepo(db);
 
@@ -61,6 +65,21 @@ function createReservationService({ db, redis, logger = console }) {
   }
 
   /**
+   * Undo a waitlist spot whose MongoDB record failed. ZREM is atomic, but the
+   * answer matters: 0 means the customer is NO LONGER waiting, because a release
+   * promoted them in the meantime. They now hold a unit the customer was just
+   * told they do not have, so give that unit back too, or it would sit unpaid
+   * for a full hold TTL with nobody knowing.
+   */
+  async function abandonWaitlistSpot(saleId, userId) {
+    const k = saleKeys(saleId);
+    const removed = await guardRedis(() => redis.zrem(k.waitlist, userId));
+    if (removed) return;
+    const reservationId = await guardRedis(() => redis.hget(k.holdIds, userId));
+    if (reservationId) await releaseHold(saleId, userId, reservationId, { finalStatus: 'CANCELLED' });
+  }
+
+  /**
    * "Add to Cart". Redis decides atomically; then MongoDB records the decision.
    * Returns { httpStatus, body }.
    */
@@ -91,19 +110,45 @@ function createReservationService({ db, redis, logger = console }) {
       }
 
       case 'ALREADY_RESERVED': {
-        const [, reservationId, expiresAtMs] = r;
-        const expiresAt = new Date(Number(expiresAtMs)).toISOString();
-        return { httpStatus: 200, body: { status: 'RESERVED', reservationId, expiresAt } };
+        const [, reservationId, expiresAtMs, seq] = r;
+        const expiresAt = new Date(Number(expiresAtMs));
+        // SELF-HEALING. The first click may have been decided in Redis but never
+        // recorded (process died between the two steps, or the reply was lost and
+        // the command was re-sent). The hold is real, so make sure MongoDB has
+        // it; payments and cancels look the reservation up there. `seq` is the
+        // sale's latest decision number, so any newer decision still wins.
+        const doc = await repo.findBySaleAndUser(saleId, userId);
+        if (!(doc && doc.status === 'RESERVED' && doc.reservationId === reservationId)) {
+          try {
+            await repo.markReserved(saleId, userId, seq, { reservationId, expiresAt });
+          } catch (err) {
+            logger.error(`[reserve] could not re-record hold of ${userId}: ${err.message}`);
+            throw recordPending();
+          }
+        }
+        return { httpStatus: 200, body: { status: 'RESERVED', reservationId, expiresAt: expiresAt.toISOString() } };
       }
 
       case 'WAITLISTED': {
-        const [, position, seq] = r;
+        const [, position, seq, promotedUserId, promotedReservationId, promotedExpiresAtMs] = r;
+        // A unit was free while people were already waiting: reserve.lua gave it to
+        // the head of the line (FIFO). Record that hold too.
+        if (promotedUserId) {
+          try {
+            await repo.markReserved(saleId, promotedUserId, seq, {
+              reservationId: promotedReservationId,
+              expiresAt: new Date(Number(promotedExpiresAtMs)),
+            });
+          } catch (err) {
+            // Redis already decided; the reconciler writes the missing record later.
+            logger.error(`[reserve] promoted ${promotedUserId} but MongoDB write failed: ${err.message}`);
+          }
+        }
         try {
           await repo.markWaitlisted(saleId, userId, seq);
         } catch (err) {
-          // Undo: take them off the waitlist (ZREM is a single atomic command).
           logger.error(`[reserve] MongoDB write failed, removing ${userId} from waitlist: ${err.message}`);
-          await guardRedis(() => redis.zrem(k.waitlist, userId));
+          await abandonWaitlistSpot(saleId, userId);
           throw dbUnavailable();
         }
         return { httpStatus: 202, body: { status: 'WAITLISTED', position } };

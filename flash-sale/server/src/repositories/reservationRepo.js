@@ -23,13 +23,20 @@ function createReservationRepo(db) {
     if (unset.length) update.$unset = Object.fromEntries(unset.map((f) => [f, '']));
     try {
       await reservations.updateOne(
-        { saleId, userId, $or: [{ lastSeq: { $exists: false } }, { lastSeq: { $lt: seq } }] },
+        {
+          saleId,
+          userId,
+          // A purchase is FINAL: no Redis-side decision (a stale one, or a repair
+          // after Redis lost its last second) may turn CONFIRMED back into a hold.
+          status: { $ne: 'CONFIRMED' },
+          $or: [{ lastSeq: { $exists: false } }, { lastSeq: { $lt: seq } }],
+        },
         update,
         { upsert: true }
       );
       return true;
     } catch (err) {
-      // The document exists but has a newer lastSeq, so the filter did not match
+      // The document exists but is CONFIRMED or has a newer lastSeq, so the filter did not match
       // and the upsert tried to insert a second document for (saleId, userId).
       // The unique index refused it: this write is stale, ignore it.
       if (err.code === DUPLICATE_KEY) return false;

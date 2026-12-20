@@ -32,6 +32,10 @@ const createSaleSchema = z
 /** Members per ZADD/HSET while staging a rebuild: keeps every write small. */
 const REBUILD_BATCH = 5000;
 
+/** A crashed rebuilder must not block the sale for long: its lock expires by itself. */
+const REBUILD_LOCK_MS = 60_000;
+const UNLOCK = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0";
+
 /** The fields Redis needs. Times are stored as epoch milliseconds so Lua can compare numbers. */
 function toRedisMeta(sale) {
   return {
@@ -174,7 +178,7 @@ function createSaleService({ db, redis }) {
    * before the crash may be missing. That unit simply returns to stock; the
    * MongoDB sold-count guard still makes an oversell impossible.
    */
-  async function rebuildRedisFromMongo(saleId) {
+  async function rebuildUnderLock(saleId, force) {
     const sale = await repo.findById(saleId);
     if (!sale) throw new AppError(404, 'SALE_NOT_FOUND', `Sale "${saleId}" not found`);
     const docs = await db.collection('reservations').find({ saleId }).toArray();
@@ -206,7 +210,7 @@ function createSaleService({ db, redis }) {
     // The collections can be huge (a waitlist of up to 1,000,000), and one giant
     // MULTI is a single multi-megabyte write that can stall. So they are first
     // written into private STAGING keys in small batches; nobody reads those.
-    // Then ONE small MULTI swaps them in with RENAME, so no request ever sees a
+    // Then ONE atomic script swaps them in with RENAME, so no request ever sees a
     // half-rebuilt sale. Staging keys keep the {saleId} hash tag (same cluster
     // slot) and carry a TTL so a crashed rebuild leaves nothing behind for long.
     const k = saleKeys(saleId);
@@ -227,17 +231,19 @@ function createSaleService({ db, redis }) {
         }
       }
 
-      const tx = redis
-        .multi()
-        .del(k.meta, k.stock, k.holds, k.holdIds, k.waitlist, k.buyers, k.seq)
-        .hset(k.meta, toRedisMeta(sale))
-        .set(k.stock, room - holds.length)
-        .set(k.seq, maxSeq);
-      for (const [name, { key, pairs }] of Object.entries(staged)) {
-        // RENAME of a missing key is an error, and RENAME keeps the staging TTL.
-        if (pairs.length) tx.rename(key, k[name]).persist(k[name]);
+      // ONE atomic script, conditional unless `force`: see rebuild-swap.lua.
+      const swapped = await guardRedis(() =>
+        redis.swapRebuilt(
+          k.meta, k.stock, k.holds, k.holdIds, k.waitlist, k.buyers, k.seq,
+          staged.holds.key, staged.holdIds.key, staged.waitlist.key, staged.buyers.key,
+          force ? '1' : '0', room - holds.length, maxSeq,
+          ...Object.entries(toRedisMeta(sale)).flat()
+        )
+      );
+      if (!swapped) {
+        await redis.del(...stagingKeys).catch(() => {});
+        return { saleId, skipped: true };
       }
-      await guardRedis(async () => execResults(await tx.exec()));
     } catch (err) {
       await redis.del(...stagingKeys).catch(() => {});
       throw err;
@@ -251,6 +257,30 @@ function createSaleService({ db, redis }) {
       buyers: buyers.length,
       seq: maxSeq,
     };
+  }
+
+  /**
+   * Rebuilds a sale's Redis state from MongoDB, one server at a time.
+   *
+   * - A per-sale lock (SET NX with an expiry, released only by its owner) keeps two
+   *   servers from staging the same rebuild at once: the loser gets 409.
+   * - Without `force` the rebuild only runs while the sale's state is INCOMPLETE,
+   *   and the final swap re-checks that atomically (rebuild-swap.lua), so a rebuild
+   *   can never wipe a sale that came back to life in the meantime.
+   * - `force` (operator only) overwrites a complete sale: use it on a stopped sale.
+   */
+  async function rebuildRedisFromMongo(saleId, { force = false } = {}) {
+    const k = saleKeys(saleId);
+    const token = crypto.randomUUID();
+    const locked = await guardRedis(() => redis.set(k.rebuildLock, token, 'PX', REBUILD_LOCK_MS, 'NX'));
+    if (!locked) throw new AppError(409, 'REBUILD_IN_PROGRESS', 'Another server is already rebuilding this sale');
+    try {
+      // Checked AFTER taking the lock: whoever held it before us may have finished.
+      if (!force && (await guardRedis(() => redis.exists(k.meta, k.stock))) === 2) return { saleId, skipped: true };
+      return await rebuildUnderLock(saleId, force);
+    } finally {
+      await redis.eval(UNLOCK, 1, k.rebuildLock, token).catch(() => {}); // expires on its own if this fails
+    }
   }
 
   /** Highest decision seq MongoDB has recorded for a sale (0 if none). */
@@ -276,8 +306,13 @@ function createSaleService({ db, redis }) {
     const k = saleKeys(saleId);
     const present = await guardRedis(() => redis.exists(k.meta, k.stock));
     if (present < 2) {
-      await rebuildRedisFromMongo(saleId);
-      return true;
+      try {
+        const r = await rebuildRedisFromMongo(saleId);
+        return !r.skipped;
+      } catch (err) {
+        if (err.code === 'REBUILD_IN_PROGRESS') return false; // another server is on it
+        throw err;
+      }
     }
     const sale = await repo.findById(saleId);
     const floor = await maxSeqInMongo(saleId);

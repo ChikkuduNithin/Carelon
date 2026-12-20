@@ -43,7 +43,7 @@ function devRouter({ db, redis, saleService, paymentService }) {
 
   const resetSchema = z.object({
     startInSec: z.number().int().min(0).max(3600).default(10),
-    totalStock: z.number().int().min(1).max(50).default(10),
+    totalStock: z.number().int().min(1).max(500).default(10),
     holdTtlSec: z.number().int().min(5).max(3600).default(600),
   });
   router.post('/sales/:saleId/reset', validateBody(resetSchema), async (req, res) => {

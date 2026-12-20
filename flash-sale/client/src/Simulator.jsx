@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useMemo, memo } from 'react';
 import { api } from './api.js';
 import { usePolling } from './hooks.js';
 import { customerName, rupees } from './format.js';
@@ -49,6 +49,18 @@ function Knob({ id, label, unit, limits, value, onChange, presets, disabled }) {
   );
 }
 
+const BEAD_TITLE = { paid: 'paid', won: 'phone in cart', line: 'in line', out: 'no phone' };
+/** The grid of customers. Memoised: it only redraws when a customer's state actually changes. */
+const Beads = memo(function Beads({ states }) {
+  return (
+    <ul className="beads" aria-label={`Each square is one of ${states.length} customers`}>
+      {states.map(([u, s]) => (
+        <li key={u} className={`bead bead--${s}`} title={`${customerName(u)}: ${BEAD_TITLE[s]}`} />
+      ))}
+    </ul>
+  );
+});
+
 /**
  * Run the rush at any size. You choose how many phones and customers, what the
  * winners do next, and the page restarts the sale, fires every click at the
@@ -59,8 +71,8 @@ export default function Simulator() {
   const [customers, setCustomers] = useState('20');
   const [startIn, setStartIn] = useState('3');
   const [holdSec, setHoldSec] = useState(60);
-  const [payPct, setPayPct] = useState(60);
-  const [failPct, setFailPct] = useState(20);
+  const [payPct, setPayPct] = useState(70);
+  const [failPct, setFailPct] = useState(30);
   const [payAllBelow, setPayAllBelow] = useState('0');
   const [round, setRound] = useState(1);
   const [promoted, setPromoted] = useState(0);
@@ -74,10 +86,19 @@ export default function Simulator() {
 
   useEffect(() => () => ctrl.current?.abort(), []);
 
+  // Re-render only when something changed: with 1,000 customers a board is large and
+  // redrawing it every second for an identical answer is what made the page lag.
+  const lastSeen = useRef({ sale: '', board: '' });
   usePolling(async () => {
     const [s, b] = await Promise.all([api.getSale(), api.getBoard()]);
-    if (s.ok) setSale(s.body);
-    if (b.ok) setBoard(b.body);
+    if (s.ok) {
+      const key = JSON.stringify({ ...s.body, serverTime: 0 });
+      if (key !== lastSeen.current.sale) { lastSeen.current.sale = key; setSale(s.body); }
+    }
+    if (b.ok) {
+      const key = JSON.stringify(b.body);
+      if (key !== lastSeen.current.board) { lastSeen.current.board = key; setBoard(b.body); }
+    }
   }, 1000);
 
   const busy = phase !== 'idle';
@@ -185,6 +206,17 @@ export default function Simulator() {
   const sold = board.buyers.length;
   const inCarts = board.held.length;
   const consistent = sold + inCarts <= total;
+  // Every phone is paid for and no cart is open: nobody in the line can ever get one now.
+  const settled = Boolean(run) && board.stock <= 0 && board.held.length === 0 && board.waitlist.length > 0;
+  const lineLeft = settled ? 0 : board.waitlist.length;
+  const missedOut = (tally?.turnedAway ?? 0) + (settled ? board.waitlist.length : 0);
+  const beadStates = useMemo(() => {
+    if (!run) return [];
+    const paid = new Set(board.buyers);
+    const held = new Set(board.held.map((h) => h.userId));
+    const line = new Set(board.waitlist);
+    return customerIds(run.customers).map((u) => [u, paid.has(u) ? 'paid' : held.has(u) ? 'won' : line.has(u) && !settled ? 'line' : 'out']);
+  }, [run, board, settled]);
   const phaseText = {
     resetting: 'Restarting the sale…',
     waiting: 'Clicks are armed and go out the moment the sale opens.',
@@ -269,8 +301,8 @@ export default function Simulator() {
                 <div className="figure figure--paid"><strong>{sold}</strong><span>paid</span></div>
                 <div className="figure figure--held"><strong>{inCarts}</strong><span>in a cart</span></div>
                 <div className="figure"><strong>{Math.max(0, board.stock)}</strong><span>still free</span></div>
-                <div className="figure figure--line"><strong>{board.waitlist.length}</strong><span>in line</span></div>
-                <div className="figure"><strong>{tally.turnedAway}</strong><span>turned away</span></div>
+                <div className="figure figure--line"><strong>{lineLeft}</strong><span>in line</span></div>
+                <div className="figure"><strong>{missedOut}</strong><span>{settled ? 'missed out' : 'turned away'}</span></div>
               </div>
 
               <p className={`verdict${consistent ? '' : ' verdict--bad'}`} aria-live="polite">
@@ -278,6 +310,7 @@ export default function Simulator() {
                   <>
                     <strong>{run.customers} customers</strong> went for <strong>{run.phones} {run.phones === 1 ? 'phone' : 'phones'}</strong>. {tally.won} got one at the click and {tally.lined} joined the line.
                     {' '}Paid orders plus carts never went past the stock{sale && sold ? `, ${sold} sold at ${rupees(sale.salePrice)}` : ''}.
+                    {settled && ` All ${total} phones are sold, so the ${board.waitlist.length} still in line missed out.`}
                     {promoted > 0 && ` ${promoted} more got a phone from the line as carts failed or expired, over ${round - 1} ${round - 1 === 1 ? 'round' : 'rounds'}.`}
                   </>
                 ) : (
@@ -285,12 +318,7 @@ export default function Simulator() {
                 )}
               </p>
 
-              <ul className="beads" aria-label={`Each square is one of ${run.customers} customers`}>
-                {customerIds(run.customers).map((u) => {
-                  const s = customerState(u, board);
-                  return <li key={u} className={`bead bead--${s}`} title={`${customerName(u)}: ${{ paid: 'paid', won: 'phone in cart', line: 'in line', out: 'no phone' }[s]}`} />;
-                })}
-              </ul>
+              <Beads states={beadStates} />
               <div className="key" aria-hidden="true">
                 <span><i style={{ background: 'var(--ok)' }} />Paid</span>
                 <span><i style={{ background: 'var(--hot)' }} />Phone in cart</span>

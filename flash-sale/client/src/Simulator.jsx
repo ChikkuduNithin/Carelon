@@ -284,9 +284,9 @@ export default function Simulator() {
                 })}
               </ul>
               <div className="key" aria-hidden="true">
-                <span><i style={{ background: 'var(--jade)' }} />Paid</span>
-                <span><i style={{ background: 'var(--rose)' }} />Phone in cart</span>
-                <span><i style={{ background: 'var(--brass)' }} />In line</span>
+                <span><i style={{ background: 'var(--ok)' }} />Paid</span>
+                <span><i style={{ background: 'var(--hot)' }} />Phone in cart</span>
+                <span><i style={{ background: 'var(--accent)' }} />In line</span>
                 <span><i style={{ boxShadow: 'inset 0 0 0 1px var(--muted)' }} />No phone</span>
               </div>
             </>

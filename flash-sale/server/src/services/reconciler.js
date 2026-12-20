@@ -17,6 +17,7 @@ const { createReservationRepo } = require('../repositories/reservationRepo');
 function createReconciler({ db, redis, ensureRedisState, intervalMs = 60_000, graceMs = 30_000, logger = console }) {
   const repo = createReservationRepo(db);
   let timer = null;
+  let running = false;
 
   async function reconcileSale(saleId) {
     const k = saleKeys(saleId);
@@ -117,6 +118,10 @@ function createReconciler({ db, redis, ensureRedisState, intervalMs = 60_000, gr
   }
 
   async function tick() {
+    // A pass over a big sale can take longer than the interval. Two passes at once
+    // would only repeat each other's work and double the load on both stores.
+    if (running) return;
+    running = true;
     try {
       const results = await reconcileAll();
       for (const [saleId, r] of Object.entries(results)) {
@@ -124,6 +129,8 @@ function createReconciler({ db, redis, ensureRedisState, intervalMs = 60_000, gr
       }
     } catch (err) {
       logger.error(`[reconcile] failed: ${err.message}`);
+    } finally {
+      running = false;
     }
   }
 

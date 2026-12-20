@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api } from '../api.js';
 import { usePolling } from '../hooks.js';
 import { customerName, describeCart, formatDuration, rupees } from '../format.js';
@@ -6,11 +6,16 @@ import { customerName, describeCart, formatDuration, rupees } from '../format.js
 const CUSTOMERS = Array.from({ length: 20 }, (_, i) => `u${i + 1}`);
 
 /** One shopper's view: pick who you are, add to cart, see your place, pay. */
-export default function CartPanel({ sale, serverNow }) {
-  const [user, setUser] = useState('u1');
+export default function CartPanel({ sale, serverNow, user, onUserChange }) {
   const [cart, setCart] = useState({ status: 'LOADING' });
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState(null);
+
+  // A different customer (picked here, or clicked in the rush results): start from a clean view.
+  useEffect(() => {
+    setCart({ status: 'LOADING' });
+    setMessage(null);
+  }, [user]);
 
   const refresh = async () => {
     const r = await api.myStatus(user);
@@ -39,10 +44,10 @@ export default function CartPanel({ sale, serverNow }) {
 
   return (
     <section className="panel cart" aria-labelledby="cart-title">
-      <h2 id="cart-title">Your cart</h2>
+      <h2 id="cart-title" tabIndex={-1}>{customerName(user)}&rsquo;s cart</h2>
       <label className="field">
         <span>Shopping as</span>
-        <select value={user} onChange={(e) => { setUser(e.target.value); setCart({ status: 'LOADING' }); setMessage(null); }}>
+        <select value={user} onChange={(e) => onUserChange(e.target.value)}>
           {CUSTOMERS.map((u) => (
             <option key={u} value={u}>{customerName(u)}</option>
           ))}

@@ -40,6 +40,20 @@ describe('unpaid hold expires (hold TTL shortened to 1 s for the test)', () => {
     await expectInvariant(ctx.redis, SALE);
   });
 
+  test('a burst of 40 expiries is released side by side: every unit goes to a different waiter, none twice', async () => {
+    await createSale({ totalStock: 40, holdTtlSec: 1 });
+    await Promise.all(Array.from({ length: 40 }, (_, i) => reserve(`w${i}`).expect(201)));
+    await Promise.all(Array.from({ length: 40 }, (_, i) => reserve(`q${i}`).expect(202)));
+    await sleep(1100);
+    const res = await releaseExpired().expect(200);
+    expect(res.body).toEqual({ released: 40, promoted: 40 });
+    const holders = (await ctx.redis.zrange(`sale:{${SALE}}:holds`, 0, -1)).sort();
+    expect(holders).toEqual(Array.from({ length: 40 }, (_, i) => `q${i}`).sort());
+    expect(await ctx.db.collection('reservations').countDocuments({ status: 'RESERVED' })).toBe(40);
+    expect(await ctx.db.collection('reservations').countDocuments({ status: 'EXPIRED' })).toBe(40);
+    await expectInvariant(ctx.redis, SALE);
+  });
+
   test('nobody waiting: the expired unit goes back to stock', async () => {
     await createSale({ totalStock: 2, holdTtlSec: 1 });
     await reserve('u1');

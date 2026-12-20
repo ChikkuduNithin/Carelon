@@ -110,7 +110,7 @@ export default function Simulator() {
     if (waitMs > 0 && !(await waitForOpen(waitMs + 30, mine.signal))) return setPhase('idle');
 
     setPhase('sending');
-    const clicks = await Promise.all(customerIds(nCustomers).map(async (user) => ({ user, ...(await api.reserve(user)) })));
+    const clicks = await Promise.all(customerIds(nCustomers).map(async (user) => ({ user, ...(await api.reserve(user, mine.signal)) })));
     if (mine.signal.aborted) return setPhase('idle');
     const winners = clicks.filter((c) => c.status === 201);
     const split = splitWinners(winners.map((w) => w.user), payPct, failPct);
@@ -119,9 +119,11 @@ export default function Simulator() {
     setPhase('paying');
     const byUser = new Map(winners.map((w) => [w.user, w.body.reservationId]));
     await Promise.all([
-      ...split.pay.map((u) => api.pay(u, byUser.get(u), 'success')),
-      ...split.fail.map((u) => api.pay(u, byUser.get(u), 'fail')),
+      ...split.pay.map((u) => api.pay(u, byUser.get(u), 'success', mine.signal)),
+      ...split.fail.map((u) => api.pay(u, byUser.get(u), 'fail', mine.signal)),
     ]);
+
+    if (mine.signal.aborted) return setPhase('idle');
 
     // Phones that come back (failed payment, expired hold) move to the next people in line.
     // Those people shop like everyone else, until the carts are empty or the simulation is stopped.
@@ -131,7 +133,7 @@ export default function Simulator() {
     let quiet = 0;
     while (!mine.signal.aborted) {
       if (!(await waitForOpen(600, mine.signal))) break;
-      const b = await api.getBoard();
+      const b = await api.getBoard(mine.signal);
       if (!b.ok) break;
       const fresh = newlyHeld(b.body, handled);
       if (fresh.length) {
@@ -145,9 +147,9 @@ export default function Simulator() {
             handled.add(u);
             const outcome = everyone ? 'pay' : decideOutcome(Math.random(), payPct, failPct);
             if (outcome === 'walk') return;
-            const mineNow = await api.myStatus(u);
+            const mineNow = await api.myStatus(u, mine.signal);
             if (mineNow.ok && mineNow.body.reservationId) {
-              await api.pay(u, mineNow.body.reservationId, outcome === 'pay' ? 'success' : 'fail');
+              await api.pay(u, mineNow.body.reservationId, outcome === 'pay' ? 'success' : 'fail', mine.signal);
             }
           })
         );
@@ -166,7 +168,11 @@ export default function Simulator() {
     setPhase('idle');
   }
 
-  const stop = () => ctrl.current?.abort();
+  // Cancels every request still in flight and returns the page to idle at once.
+  const stop = () => {
+    ctrl.current?.abort();
+    setPhase('idle');
+  };
   const setPay = (v) => {
     setPayPct(v);
     setFailPct((f) => Math.min(f, 100 - v));

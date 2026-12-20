@@ -4,8 +4,9 @@ A backend (with a small React demo) that sells **10 phones at ₹10,000 (50% off
 
 | | |
 |---|---|
+| **Live demo** | **https://carelon-flash-sale.vercel.app** (React on Vercel → Express on Render → Upstash Redis + MongoDB Atlas, all free tiers). The first load can take about a minute while the free Render server wakes up. See [section 21](#21-deploying-on-free-tiers) |
 | **Stack** | Node.js 24 · Express 5 · Redis 7 (atomic Lua scripts) · MongoDB 8 (native driver) · React 19 + Vite |
-| **Tests** | 167 server tests (Jest + Supertest) and 14 client tests (Vitest), run by GitHub Actions on every push and pull request to `main`, including a 2,000-operation random stress test and a test that proves the test suite can catch overselling |
+| **Tests** | 167 server tests (Jest + Supertest) and 34 client tests (Vitest), run by GitHub Actions on every push and pull request to `main`, including a 2,000-operation random stress test and a test that proves the test suite can catch overselling |
 | **Load test** | 1,000 customers across 4 server processes: exactly 10 phones allocated, 0 oversells, p95 700 ms |
 | **Code** | everything lives in [`flash-sale/`](flash-sale/): [`server/`](flash-sale/server/) and [`client/`](flash-sale/client/) |
 
@@ -33,6 +34,7 @@ A backend (with a small React demo) that sells **10 phones at ₹10,000 (50% off
 18. [Known limits and what I would do next](#18-known-limits-and-what-i-would-do-next)
 19. [Interview questions to be ready for](#19-interview-questions-to-be-ready-for)
 20. [How the work was delivered](#20-how-the-work-was-delivered)
+21. [Deploying on free tiers](#21-deploying-on-free-tiers)
 
 ---
 
@@ -71,6 +73,7 @@ docker compose up -d redis                 # Redis 7: AOF persistence, noevictio
 
 cd server
 npm install
+cp .env.example .env                       # turns on the demo routes the React app uses (ENABLE_DEV_ROUTES=1)
 npm run seed -- --reset --start-in 30      # creates the Diwali sale, opening in 30 s
 npm start                                  # http://localhost:4000
 
@@ -80,11 +83,13 @@ npm run build                              # the server now serves the app at ht
 #   or, for live reload while editing:  npm run dev  ->  http://localhost:5173 (proxies /api)
 ```
 
-**Try it in the browser:**
-1. Press **Send 20 clicks**: 10 lamps light up with names and countdowns, 10 customers join the line.
-2. Under **Your cart**, pick *Customer 1* and **Pay ₹10,000**: the lamp turns teal.
-3. Pick *Customer 2* and **Simulate a failed payment**: the phone moves to the first person in line.
-4. At the bottom, choose a **20-second** cart hold and **Restart sale** to watch carts expire and the line move within a minute.
+**Try it in the browser.** Three tabs at the top switch between three ways to use the same sale:
+
+1. **Shop** (one shopper): **Add to cart**, then **Pay** opens a checkout pop-up with a live countdown (UPI or card; test mode, no real money). Pay to reach the **Order placed** screen, close the pop-up to leave and come back before the clock runs out, or choose **Simulate a failed payment**. When all phones are taken the button becomes **Join the line**, and you are promoted automatically when someone ahead does not pay.
+2. **20 customers** (the 12:00 rush): press **Send 20 clicks** to see 10 lamps light up and 10 customers join the line. **Click any customer** in the results (or in the line) to open their cart: add to cart, pay, simulate a failed payment, or remove the phone.
+3. **Simulator**: any number of phones and customers, with winners who pay, fail or walk away.
+
+At the bottom of the Shop and 20-customer pages, choose a **20-second** cart hold and **Restart sale** to watch carts expire and the line move within a minute.
 
 **From the command line** (server running):
 
@@ -99,7 +104,7 @@ npm run load-test -- --users 1000 --procs 4          # multi-process proof; exit
 
 ```bash
 cd flash-sale/server && npm test     # 167 tests; uses Redis DB 1 and the flashsale_test database only
-cd flash-sale/client && npm test     # 14 tests
+cd flash-sale/client && npm test     # 34 tests
 cd flash-sale/client && npm run build
 FUZZ_SEED=42 npx jest fuzz           # replay the random stress test with a chosen seed
 ```
@@ -227,7 +232,7 @@ Each decision below was made explicitly (most confirmed before any code was writ
 
 ## 7. The allocation algorithm (the Lua scripts)
 
-All four scripts live in [`flash-sale/server/src/redis/lua/`](flash-sale/server/src/redis/lua/). Each one reads Redis's own clock and checks that every key it needs exists **before** it changes anything; if state is missing it answers `STATE_MISSING` instead of guessing.
+All five scripts live in [`flash-sale/server/src/redis/lua/`](flash-sale/server/src/redis/lua/). Each one reads Redis's own clock and checks that every key it needs exists **before** it changes anything; if state is missing it answers `STATE_MISSING` instead of guessing.
 
 ### `reserve.lua`: Add to cart
 
@@ -248,11 +253,15 @@ flowchart TD
     W -- yes --> AW["ALREADY_WAITLISTED → 202<br/>(current position)"]
     W -- no --> SEQ["seq = INCR arrival counter"]
     SEQ --> ST{"stock > 0?"}
-    ST -- yes --> RES["DECR stock<br/>add hold (expires now + 10 min)<br/>RESERVED → 201"]
+    ST -- yes --> FQ{"someone already<br/>waiting?"}
+    FQ -- no --> RES["DECR stock<br/>add hold (expires now + 10 min)<br/>RESERVED → 201"]
+    FQ -- "yes (repaired state only)" --> PR["unit goes to the HEAD of the line<br/>newcomer joins the back<br/>WAITLISTED → 202"]
     ST -- no --> CAP{"line full?"}
     CAP -- yes --> SO["SOLD_OUT → 409"]
     CAP -- no --> WL["join line at seq<br/>WAITLISTED → 202 + position"]
 ```
+
+Two details worth knowing. `ALREADY_RESERVED` also returns the sale's latest decision number, so the server can **re-record a hold MongoDB missed** (a crash between "Redis decided" and "MongoDB recorded" heals itself on the customer's next click). And the "someone already waiting" branch is a **fairness guard**: normally a free unit and a waiting customer never exist together, but if state was ever repaired into that shape, a newcomer still cannot jump the queue.
 
 ### `release.lua`: expiry, failed payment, remove from cart
 
@@ -267,6 +276,10 @@ flowchart TD
 - The hold is not theirs, or has a different id → `NOT_HELD`.
 - The hold has expired → `EXPIRED` (refund).
 - Otherwise move the customer from *holds* to *buyers* → `CONFIRMED`.
+
+### `rebuild-swap.lua`
+
+Puts a sale rebuilt from MongoDB live, atomically, and **only if nobody else already has**. Two servers can both notice a sale's keys are missing and both rebuild; if the slower one then overwrote the live state with its older MongoDB snapshot, customers who were told "reserved" would silently lose their phones. So an automatic rebuild refuses to overwrite a complete sale, a per-sale lock (with an expiry) stops two servers rebuilding at once, and only an operator's `?force=1` may overwrite.
 
 ### `seq-floor.lua`
 
@@ -556,20 +569,20 @@ All tests run against a **real** Redis (DB 1) and a **real** MongoDB (`flashsale
 
 | Suite | Tests | What it proves |
 |---|---|---|
-| `lua.test.js` | 20 | Every branch of `reserve`, `release`, `confirm` and `seq-floor`, including missing state, expired holds, a full line, and Redis time conversion |
+| `lua.test.js` | 21 | Every branch of `reserve`, `release`, `confirm` and `seq-floor`, including missing state, expired holds, a full line, and Redis time conversion |
 | `concurrency.test.js` | 5 | 20 customers at once → exactly 10 `201` + 10 `202` (positions 1–10); arrival order is first come, first served; 1,000 customers → exactly 10 holds; one customer clicking 50 times → one hold |
 | `reservation.test.js` | 9 | Duplicate clicks, expired hold, sale window, waitlist cap, authentication, stale MongoDB writes ignored |
 | `status.test.js` | 9 | `/reservations/me` for every state, including live waitlist position |
 | `expiry.test.js` | 11 | Carts expire, #1 is promoted and #2 moves to position 1, no promotion after the sale ends, two sweepers at once |
 | `payment.test.js` | 23 | Pay, retry, same Idempotency-Key, different paymentRef (`DUPLICATE_PAYMENT`), two racing payments, pay after expiry (`410` + refund, `soldCount` unchanged), failed payment → promotion, second failure is a no-op, signature forged or too old, sold-count guard closes the reservation as `REFUND_REQUIRED`, a failure callback after a refund says `REFUND_REQUIRED` (not `ALREADY_PAID`) |
 | `failure.test.js` | 12 | Redis down → `503` and nothing written; MongoDB write fails → `503` and the hold is undone; partial Redis data loss; counter behind MongoDB; sweeper during a MongoDB outage; 150 corrupted holds |
-| `correctness.test.js` | 11 | Transient `404` never replayed, hold re-recorded on a duplicate click, CONFIRMED can never regress (and a lost confirmation is replayed), a free unit goes to the head of the line, waitlist rollback that races a promotion |
+| `correctness.test.js` | 10 | Transient `404` never replayed, hold re-recorded on a duplicate click, CONFIRMED can never regress (and a lost confirmation is replayed), a free unit goes to the head of the line, waitlist rollback that races a promotion |
 | `recovery.test.js` | 6 | Stale rebuild cannot overwrite a live sale, two servers rebuilding at once, rebuild lock owner and expiry, `?force=1` |
 | `operations.test.js` | 11 | Production config refuses defaults, dev routes opt-in, reconciler passes never overlap, Redis outage vs bug logging |
 | `hardening.test.js` | 11 | Rate limit, reconciler repairs, Redis wiped then `rebuild-cache` restores the exact same state |
 | `reconciler.test.js` | 6 | Orphan holds (no reservation id) are skipped without a crash or duplicate-key error; grace checks use Redis `TIME` with the app clock an hour ahead or behind |
 | `rebuild.test.js` | 3 | A 150,000-person line rebuilds (the old `Math.max(...array)` overflowed the stack); holds are kept or dropped by Redis `TIME`, not the app clock |
-| `sale.test.js`, `health.test.js`, `dev.test.js` | 23 | Sale creation and status, health checks, demo routes off in production |
+| `sale.test.js`, `health.test.js`, `dev.test.js` | 27 | Sale creation and status, health checks, demo routes off in production |
 | `fuzz.test.js` | 1 | **2,000 random concurrent operations** (reserve, pay, fail, cancel, expire, duplicate payment, forged release). After every round: the invariant holds, `soldCount ≤ 10`, Redis and MongoDB agree on how many sold, and at the end the reconciler finds **nothing** to repair. Seeded and replayable. |
 | `negative-control.test.js` | 2 | A naive "read stock, check, write stock − 1" version run under the same load **does** oversell. This proves the tests are capable of catching the bug they guard against. |
 
@@ -604,14 +617,22 @@ All tests run against a **real** Redis (DB 1) and a **real** MongoDB (`flashsale
 
 ## 15. The React demo
 
-A single page in [`flash-sale/client/`](flash-sale/client/), styled for a Diwali night (indigo, marigold, rose and teal, with the Yatra One and Hind fonts):
+A small app in [`flash-sale/client/`](flash-sale/client/) with **three tabs**, one hash route each, so the static build needs no server rewrite rules. It uses a light "rangoli" palette: indigo ink on a lilac-white page, marigold for the one action that matters, magenta for a running clock, emerald for "yours" (Bricolage Grotesque and Figtree fonts).
 
-- **The lamp row:** one oil lamp per phone. Lit marigold when free, rose with the holder's name and a countdown when in a cart, teal when paid.
-- **Your cart:** pick any of 20 customers; add to cart, see the 10-minute countdown or your place in line (polled every few seconds), pay, simulate a failed payment, or remove the phone.
-- **The 12:00 rush:** sends all 20 customers' clicks at the instant the sale opens (timed by the server's clock). Each customer's tile then follows them **live** ("Paid", "Has a phone in cart", "In line, number N", "No phone now"), with what happened at the rush shown underneath, and the live line is listed below.
-- **Restart the sale:** choose when it opens and how long carts last (for example 20 seconds, to watch expiry and promotion quickly). A rush that is armed (waiting for the old opening time) is cancelled, so its clicks never land on the restarted sale.
+**Shop** (`#/`): one shopper, one phone, from product page to order.
+- A progress bar (Choose, Cart, Pay, Order placed) and the phone with live availability (one dot per phone).
+- **Add to cart** (or **Join the line** when sold out, with automatic promotion), a large hold countdown, and a **checkout pop-up**: UPI or card with field validation (card number checksum, expiry, CVV), a visible countdown, **Leave payment?** that keeps the phone in the cart until the clock runs out, **Simulate a failed payment**, and a "time is up" state if the hold expires while it is open. It is a stand-in for a gateway's hosted checkout and moves no money; "Pay" calls the real confirm flow on the server.
+- An **Order placed** screen with the order ID, which survives a page reload.
 
-The countdown uses the **server's** time (sent with every sale response), not the browser's clock.
+**20 customers** (`#/rush`): the use case itself.
+- **The lamp row:** one oil lamp per phone. Lit marigold when free, magenta with the holder's name and a countdown when in a cart, emerald when paid.
+- **The 12:00 rush:** sends all 20 customers' clicks at the instant the sale opens (timed by the server's clock). Each customer's tile then follows them live ("Paid", "Has a phone in cart", "In line, number N", "No phone now"). **Click a tile** (or a name in the line) to open that customer's cart and act for them: add to cart, pay, simulate a failed payment, or remove the phone.
+
+**Simulator** (`#/simulator`): choose any number of phones and customers, and what the winners do (pay, fail, walk away); watch the line cascade in waves as holds expire.
+
+**Restart the sale** (at the bottom of the Shop and 20-customer pages): choose when it opens and how long carts last (for example 20 seconds, to watch expiry and promotion quickly). A rush that is armed (waiting for the old opening time) is cancelled, so its clicks never land on the restarted sale.
+
+All countdowns use the **server's** time (sent with every sale response), not the browser's clock. The demo's Pay, Restart and live board use the `/api/dev` routes, which are off unless `ENABLE_DEV_ROUTES=1` (see [section 12](#12-security)).
 
 ---
 
@@ -619,6 +640,7 @@ The countdown uses the **server's** time (sent with every sale response), not th
 
 ```
 README.md                         ← this file
+render.yaml                       Render Blueprint for the API (free plan)
 .github/workflows/ci.yml          server tests (Redis 7 + MongoDB 8), client tests + build
 flash-sale/
 ├── docker-compose.yml            Redis 7: AOF everysec + noeviction; MongoDB 8 under the "full" profile
@@ -631,10 +653,10 @@ flash-sale/
 │   │   ├── errors.js             AppError(status, code, message, details)
 │   │   ├── db/                   mongo.js · redis.js · indexes.js
 │   │   ├── redis/
-│   │   │   ├── lua/              reserve.lua · release.lua · confirm.lua · seq-floor.lua   ← the core
+│   │   │   ├── lua/              reserve.lua · release.lua · confirm.lua · rebuild-swap.lua · seq-floor.lua   ← the core
 │   │   │   ├── scripts.js        registers the scripts (defineCommand → EVALSHA)
 │   │   │   ├── keys.js           hash-tagged key names
-│   │   │   ├── guard.js          Redis unreachable → 503, script error → 500
+│   │   │   ├── guard.js          Redis unreachable → 503 (cause logged), script error or code bug → 500
 │   │   │   └── time.js           Redis TIME → milliseconds
 │   │   ├── services/             saleService · reservationService · paymentService · saleState
 │   │   │                         expiryWorker · reconciler
@@ -645,8 +667,11 @@ flash-sale/
 │   ├── scripts/                  seed · demo-20 · mock-gateway · load-test
 │   └── tests/                    18 suites, 167 tests (+ helpers/)
 └── client/
-    └── src/                      App.jsx · api.js · hooks.js · format.js · rushTimer.js
-        └── components/           LampRow · CartPanel · RushPanel
+    ├── vercel.json               builds the app and proxies /api to the Render server
+    └── src/                      Shop.jsx (one shopper) · App.jsx (20 customers) · Simulator.jsx
+        │                         api.js · hooks.js · checkout.js · format.js · rushTimer.js · simulation.js
+        └── components/           TopBar · PhoneArt · CheckoutModal · OrderPlaced · RestartPanel
+                                  LampRow · CartPanel · RushPanel
 ```
 
 ---
@@ -680,7 +705,7 @@ Per-sale settings (set when the sale is created): `totalStock`, `originalPrice`,
 |---|---|
 | Customer login is a stub | Real JWT/session verification; rate limit per IP and device too. |
 | Waitlisted customers stay "waitlisted" after the sale ends, and cannot leave the line | Close out the line when the sale ends; add a "leave the line" endpoint. |
-| A promoted customer whose MongoDB write failed gets `404` when paying, until the reconciler runs (at most 60 s) | Retry the write in the background straight away. |
+| A promoted customer whose MongoDB write failed gets `404` when paying, until the reconciler runs (at most 60 s). A customer who clicks again heals it at once, and the `404` is never cached by the idempotency layer | Retry the write in the background straight away. |
 | No hold extension at checkout, so a slow payment can be refunded | Extend the hold once, when the customer enters the payment page. |
 | Many fake customer ids would get round the per-customer rate limit | Real authentication plus per-IP limits and a waiting room. |
 | Waitlisted customers poll | Server-sent events or WebSockets to push "your phone is ready". |
@@ -746,4 +771,56 @@ The system was planned first (architecture, alternatives, API, data model and te
 | F12 | This README |
 | F13 | Second audit: Redis clock in the reconciler and rebuild, orphan-hold guard, batched rebuild for huge lines, sold-count guard closes the reservation, accurate failure-callback conflicts, faster graceful shutdown, armed rush cancelled on restart, CI and an optional MongoDB container |
 
-From F3 onward each feature is on its own branch with a pull request; nothing was pushed directly to `main`.
+| F14 | Simulator page: any number of phones and customers, winners pay, fail or walk away |
+| F15 | Audit fixes, payments and reservations: idempotency never replays a transient `404`, a missed hold heals on the next click, a purchase can never be turned back into a hold, a free unit goes to the head of the line, a waitlist rollback that races a promotion gives the unit back |
+| F16 | Audit fixes, recovery: the rebuild swap is conditional and atomic, with a per-sale lock, so a stale rebuild can never overwrite a live sale |
+| F17 | Audit fixes, operations: demo routes are opt-in, production refuses default or short secrets, reconciler passes never overlap, Redis failures log their cause |
+| F18 | Shop tab (one shopper, checkout pop-up, Order placed), three-tab navigation, new colour scheme |
+| F19 | Click a customer in the 20-customer results to act for them |
+| F20 | Free-tier deployment config (Render Blueprint, Vercel proxy) |
+| F21 | This README brought up to date, with the deployment guide (pushed straight to `main` at the owner's request) |
+
+From F3 onward each feature is on its own branch with a pull request; the only direct push to `main` is the final README update (F21).
+
+---
+
+## 21. Deploying on free tiers
+
+**Live:** https://carelon-flash-sale.vercel.app (API: https://carelon.onrender.com, health check at `/health`).
+
+```
+Browser ──► Vercel (React build)
+              │  vercel.json rewrites /api/* ──►  Render (Express)  ──►  Upstash Redis (TLS)
+              │                                         └────────────►  MongoDB Atlas M0
+```
+
+The client calls relative `/api/...` paths and a Vercel rewrite forwards them to Render, so the browser sees one origin and the server needs no CORS code.
+
+**1. MongoDB Atlas (M0).** Create a cluster and a database user. Under **Network Access** allow `0.0.0.0/0` (Render's free tier has no fixed IP; without it the connection fails with an SSL "internal error"). Copy the `mongodb+srv://` string.
+
+**2. Upstash Redis.** Create a database, turn **Eviction off** (the design relies on `noeviction`), and copy the **TCP** URL, which starts with `rediss://` (two s's, TLS). Not the REST URL.
+
+**3. Render (API).** New → Blueprint with [`render.yaml`](render.yaml), or a Web Service with root directory `flash-sale/server`, build `npm ci`, start `node src/server.js`, health check `/health`. Environment:
+
+| Variable | Value |
+|---|---|
+| `MONGO_URI`, `REDIS_URL` | the two connection strings above |
+| `MONGO_DB` | `flashsale` |
+| `ADMIN_KEY`, `PAYMENT_WEBHOOK_SECRET` | long random strings |
+| `ENABLE_DEV_ROUTES` | `1` (demo mode) |
+| `NODE_ENV` | `development` (see below) |
+| `SWEEP_INTERVAL_MS` | `5000` (saves Redis commands) |
+
+> **Demo mode.** Render sets `NODE_ENV=production` by default, and the server refuses to mount `/api/dev` in production however `ENABLE_DEV_ROUTES` is set, so the demo needs `NODE_ENV=development`. Those routes are unauthenticated and can reset the sale, so remove `ENABLE_DEV_ROUTES` when the demo is over. A locked-down deployment uses `NODE_ENV=production` with real secrets and no demo routes; the Shop pay pop-up, the rush and the simulator then stop working.
+
+**4. Vercel (client).** Import the repo with root directory `flash-sale/client` (Vite preset), or run `npx vercel deploy --prod` there. [`vercel.json`](flash-sale/client/vercel.json) holds the `/api` rewrite; set its destination to your Render URL.
+
+**5. Smoke test.** Open the site and press **Restart sale**, then run the 20-customer test through the public URL. It must print exactly `RESERVED: 10   WAITLISTED: 10`, which also proves the Lua scripts work on Upstash:
+
+```bash
+cd flash-sale/server
+BASE_URL=https://carelon-flash-sale.vercel.app node scripts/demo-20.js
+```
+
+**Free-tier limits.** Render sleeps after about 15 idle minutes (the first request then takes up to a minute, and expiry sweeping pauses while it sleeps), so open `/health` before a demo. Upstash's free monthly command quota is used up by open browser tabs, which poll every second, so close them and do not run the large load test there. Keep Render, Upstash and Atlas in the same region, because each request makes three round trips.
+

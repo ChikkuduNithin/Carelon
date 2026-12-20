@@ -23,8 +23,10 @@ function adminRouter({ saleService, expiryWorker, reconciler, adminKey }) {
 
   // POST /api/admin/sales/:saleId/rebuild-cache -> disaster recovery: rebuild
   // the sale's Redis state (stock, holds, waitlist, buyers) from MongoDB.
+  // A sale whose Redis state is complete is left alone ({ skipped: true }), because
+  // MongoDB can lag Redis and a rebuild would drop live holds. ?force=1 overwrites it.
   router.post('/sales/:saleId/rebuild-cache', async (req, res) => {
-    res.json(await saleService.rebuildRedisFromMongo(req.params.saleId));
+    res.json(await saleService.rebuildRedisFromMongo(req.params.saleId, { force: req.query.force === '1' }));
   });
 
   // POST /api/admin/sales/:saleId/reconcile -> run the Redis<->MongoDB repair now.

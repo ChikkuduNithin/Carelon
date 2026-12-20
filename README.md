@@ -6,7 +6,7 @@ A backend (with a small React demo) that sells **10 phones at ₹10,000 (50% off
 |---|---|
 | **Live demo** | **https://carelon-flash-sale.vercel.app** (React on Vercel → Express on Render → Upstash Redis + MongoDB Atlas, all free tiers). The first load can take about a minute while the free Render server wakes up. See [section 21](#21-deploying-on-free-tiers) |
 | **Stack** | Node.js 24 · Express 5 · Redis 7 (atomic Lua scripts) · MongoDB 8 (native driver) · React 19 + Vite |
-| **Tests** | 167 server tests (Jest + Supertest) and 34 client tests (Vitest), run by GitHub Actions on every push and pull request to `main`, including a 2,000-operation random stress test and a test that proves the test suite can catch overselling |
+| **Tests** | 170 server tests (Jest + Supertest) and 34 client tests (Vitest), run by GitHub Actions on every push and pull request to `main`, including a 2,000-operation random stress test and a test that proves the test suite can catch overselling |
 | **Load test** | 1,000 customers across 4 server processes: exactly 10 phones allocated, 0 oversells, p95 700 ms |
 | **Code** | everything lives in [`flash-sale/`](flash-sale/): [`server/`](flash-sale/server/) and [`client/`](flash-sale/client/) |
 
@@ -103,7 +103,7 @@ npm run load-test -- --users 1000 --procs 4          # multi-process proof; exit
 **Tests:**
 
 ```bash
-cd flash-sale/server && npm test     # 167 tests; uses Redis DB 1 and the flashsale_test database only
+cd flash-sale/server && npm test     # 170 tests; uses Redis DB 1 and the flashsale_test database only
 cd flash-sale/client && npm test     # 34 tests
 cd flash-sale/client && npm run build
 FUZZ_SEED=42 npx jest fuzz           # replay the random stress test with a chosen seed
@@ -512,7 +512,7 @@ Errors always look like `{ "error": { "code": "...", "message": "...", "details"
 | `POST /api/admin/sales/:id/rebuild-cache[?force=1]` | admin | Rebuild Redis from MongoDB. A sale whose Redis state is complete is left alone (`200 {skipped: true}`) because MongoDB can lag Redis and a rebuild would drop live holds; `?force=1` overwrites it | `200 {stock, holds, waitlist, buyers, seq}` | `404`, `409 REBUILD_IN_PROGRESS` |
 | `POST /api/admin/sales/:id/reconcile` | admin | Repair Redis/MongoDB drift now | `200` summary | `404` |
 | `GET /health` | anyone | Redis and MongoDB reachable? | `200` | `503` |
-| `/api/dev/*` | demo only | Board, reset, simulated payment for the React demo. **Opt-in (`ENABLE_DEV_ROUTES=1`) and never mounted when `NODE_ENV=production`** (tested). | | |
+| `/api/dev/*` | demo only | Board, reset, simulated payment and `pay-all` (pays every open cart in one request) for the React demo. **Opt-in (`ENABLE_DEV_ROUTES=1`) and never mounted when `NODE_ENV=production`** (tested). | | |
 
 **Example**
 
@@ -573,7 +573,7 @@ All tests run against a **real** Redis (DB 1) and a **real** MongoDB (`flashsale
 | `concurrency.test.js` | 5 | 20 customers at once → exactly 10 `201` + 10 `202` (positions 1–10); arrival order is first come, first served; 1,000 customers → exactly 10 holds; one customer clicking 50 times → one hold |
 | `reservation.test.js` | 9 | Duplicate clicks, expired hold, sale window, waitlist cap, authentication, stale MongoDB writes ignored |
 | `status.test.js` | 9 | `/reservations/me` for every state, including live waitlist position |
-| `expiry.test.js` | 11 | Carts expire, #1 is promoted and #2 moves to position 1, no promotion after the sale ends, two sweepers at once |
+| `expiry.test.js` | 12 | Carts expire, #1 is promoted and #2 moves to position 1, no promotion after the sale ends, two sweepers at once, a burst of 40 expiries released side by side with no waiter served twice |
 | `payment.test.js` | 23 | Pay, retry, same Idempotency-Key, different paymentRef (`DUPLICATE_PAYMENT`), two racing payments, pay after expiry (`410` + refund, `soldCount` unchanged), failed payment → promotion, second failure is a no-op, signature forged or too old, sold-count guard closes the reservation as `REFUND_REQUIRED`, a failure callback after a refund says `REFUND_REQUIRED` (not `ALREADY_PAID`) |
 | `failure.test.js` | 12 | Redis down → `503` and nothing written; MongoDB write fails → `503` and the hold is undone; partial Redis data loss; counter behind MongoDB; sweeper during a MongoDB outage; 150 corrupted holds |
 | `correctness.test.js` | 10 | Transient `404` never replayed, hold re-recorded on a duplicate click, CONFIRMED can never regress (and a lost confirmation is replayed), a free unit goes to the head of the line, waitlist rollback that races a promotion |
@@ -582,7 +582,7 @@ All tests run against a **real** Redis (DB 1) and a **real** MongoDB (`flashsale
 | `hardening.test.js` | 11 | Rate limit, reconciler repairs, Redis wiped then `rebuild-cache` restores the exact same state |
 | `reconciler.test.js` | 6 | Orphan holds (no reservation id) are skipped without a crash or duplicate-key error; grace checks use Redis `TIME` with the app clock an hour ahead or behind |
 | `rebuild.test.js` | 3 | A 150,000-person line rebuilds (the old `Math.max(...array)` overflowed the stack); holds are kept or dropped by Redis `TIME`, not the app clock |
-| `sale.test.js`, `health.test.js`, `dev.test.js` | 27 | Sale creation and status, health checks, demo routes off in production |
+| `sale.test.js`, `health.test.js`, `dev.test.js` | 29 | Sale creation and status, health checks, demo routes off in production |
 | `fuzz.test.js` | 1 | **2,000 random concurrent operations** (reserve, pay, fail, cancel, expire, duplicate payment, forged release). After every round: the invariant holds, `soldCount ≤ 10`, Redis and MongoDB agree on how many sold, and at the end the reconciler finds **nothing** to repair. Seeded and replayable. |
 | `negative-control.test.js` | 2 | A naive "read stock, check, write stock − 1" version run under the same load **does** oversell. This proves the tests are capable of catching the bug they guard against. |
 
@@ -626,11 +626,11 @@ A small app in [`flash-sale/client/`](flash-sale/client/) with **three tabs**, o
 
 **20 customers** (`#/rush`): the use case itself.
 - **The lamp row:** one oil lamp per phone. Lit marigold when free, magenta with the holder's name and a countdown when in a cart, emerald when paid.
-- **The 12:00 rush:** sends all 20 customers' clicks at the instant the sale opens (timed by the server's clock). Each customer's tile then follows them live ("Paid", "Has a phone in cart", "In line, number N", "No phone now"). **Click a tile** (or a name in the line) to open that customer's cart and act for them: add to cart, pay, simulate a failed payment, or remove the phone.
+- **The 12:00 rush:** sends all 20 customers' clicks at the instant the sale opens (timed by the server's clock). Each customer's tile then follows them live ("Paid", "Has a phone in cart", "In line, number N", "No phone now"). **Click a tile** (or a name in the line) to open that customer's cart and act for them: add to cart, pay, simulate a failed payment, or remove the phone. **Pay all N carts at once** (also on the Simulator) pays every open cart in one request.
 
-**Simulator** (`#/simulator`): choose any number of phones and customers, and what the winners do (pay, fail, walk away); watch the line cascade in waves as holds expire.
+**Simulator** (`#/simulator`): choose any number of phones and customers, and what the winners do (pay, fail, walk away; the default is 70% pay and 30% fail, so every cart settles); watch the line cascade in waves as holds expire. **Stop here** cancels every request in flight and returns to idle at once. Once every phone is paid and no cart is open, the people still in line are shown as *missed out* and the line closes. The page redraws only when the board changes, so it stays smooth with 1,000 customers.
 
-**Restart the sale** (at the bottom of the Shop and 20-customer pages): choose when it opens and how long carts last (for example 20 seconds, to watch expiry and promotion quickly). A rush that is armed (waiting for the old opening time) is cancelled, so its clicks never land on the restarted sale.
+**Restart the sale**: on the Shop, when the sale is sold out or ended, the main button is **Restart the sale** (10 fresh phones that open in 10 seconds; "Or join the line" stays as a second choice). The full panel is at the bottom of the Shop and 20-customer pages: choose when it opens and how long carts last (for example 20 seconds, to watch expiry and promotion quickly). A rush that is armed (waiting for the old opening time) is cancelled, so its clicks never land on the restarted sale.
 
 All countdowns use the **server's** time (sent with every sale response), not the browser's clock. The demo's Pay, Restart and live board use the `/api/dev` routes, which are off unless `ENABLE_DEV_ROUTES=1` (see [section 12](#12-security)).
 
@@ -665,7 +665,7 @@ flash-sale/
 │   │   ├── middleware/           auth · rateLimit · validate · idempotency · gatewaySignature · errorHandler
 │   │   └── payments/signature.js HMAC sign/verify with timestamp
 │   ├── scripts/                  seed · demo-20 · mock-gateway · load-test
-│   └── tests/                    18 suites, 167 tests (+ helpers/)
+│   └── tests/                    18 suites, 170 tests (+ helpers/)
 └── client/
     ├── vercel.json               builds the app and proxies /api to the Render server
     └── src/                      Shop.jsx (one shopper) · App.jsx (20 customers) · Simulator.jsx
@@ -779,6 +779,9 @@ The system was planned first (architecture, alternatives, API, data model and te
 | F19 | Click a customer in the 20-customer results to act for them |
 | F20 | Free-tier deployment config (Render Blueprint, Vercel proxy) |
 | F21 | This README brought up to date, with the deployment guide (pushed straight to `main` at the owner's request) |
+| F22 | Expiry sweeper releases 20 holds at a time (it crawled on hosted databases) and Simulator **Stop** cancels in-flight requests |
+| F23 | Shop shows **Restart the sale** on a used-up sale; **Pay all carts at once** on the 20-customer page and the Simulator (`/api/dev/.../pay-all`) |
+| F24 | Simulator lag fix, the line closes when the phones are gone, default outcomes 70% pay / 30% fail, README and solution document refreshed |
 
 From F3 onward each feature is on its own branch with a pull request; the only direct push to `main` is the final README update (F21).
 

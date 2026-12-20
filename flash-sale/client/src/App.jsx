@@ -5,6 +5,7 @@ import { formatDuration, rupees } from './format.js';
 import LampRow from './components/LampRow.jsx';
 import CartPanel from './components/CartPanel.jsx';
 import RushPanel from './components/RushPanel.jsx';
+import TopBar from './components/TopBar.jsx';
 
 const HOLD_OPTIONS = [
   { label: '10 minutes', sec: 600 },
@@ -53,6 +54,7 @@ export default function App() {
 
   return (
     <div className="page">
+      <TopBar current="sale" />
       <header className="masthead">
         <h1>Diwali Mega Sale</h1>
         {sale && (

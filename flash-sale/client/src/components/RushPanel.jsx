@@ -3,6 +3,7 @@ import { api } from '../api.js';
 import { customerName } from '../format.js';
 import { waitForOpen } from '../rushTimer.js';
 
+const QUEUE_SHOWN = 20;
 const CUSTOMERS = Array.from({ length: 20 }, (_, i) => `u${i + 1}`);
 
 /**
@@ -99,10 +100,13 @@ export default function RushPanel({ sale, serverOffset, board }) {
         <p className="rush__empty">Nobody is waiting.</p>
       ) : (
         <ol className="queue">
-          {waitlist.map((u) => (
+          {waitlist.slice(0, QUEUE_SHOWN).map((u) => (
             <li key={u}>{customerName(u)}</li>
           ))}
         </ol>
+      )}
+      {waitlist.length > QUEUE_SHOWN && (
+        <p className="rush__empty">and {waitlist.length - QUEUE_SHOWN} more in line.</p>
       )}
     </section>
   );

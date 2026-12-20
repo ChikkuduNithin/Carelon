@@ -29,7 +29,7 @@ export default function LampRow({ total, board, serverNow, holdMs }) {
   const summary = `${free} of ${total} phones free, ${board.held.length} in carts, ${board.buyers.length} paid`;
 
   return (
-    <section className="lamps" aria-label={summary}>
+    <section className={`lamps${total > 30 ? ' lamps--compact' : ''}`} aria-label={summary}>
       <p className="lamps__summary">{summary}</p>
       <ol className="lamps__row">
         {lamps.slice(0, total).map((lamp, i) => (
